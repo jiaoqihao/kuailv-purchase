@@ -23,23 +23,80 @@ table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:12px 20p
 [hidden],.offline .online{display:none!important}
 @media(max-width:750px){header>div,main{padding-left:15px;padding-right:15px}main{padding-top:18px}.brand{font-size:16px}header small{font-size:12px}.shop{padding:14px 16px}#stores{grid-template-columns:1fr;margin:15px 0;gap:10px}th,td{padding:11px 9px}table{min-width:500px}h1{font-size:23px}.filters{padding:13px}.filters input{width:100%;flex:1 0 120px}.offer{grid-template-columns:1fr 1fr 1fr auto}.offer label:first-child{grid-column:1/-1}dialog{padding:17px}}
 </style>
-<header><div><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#d8f193"/><path d="M8 16h20l-2 11H10zM13 19l3-10m7 10L20 9m-4 13h4" stroke="#164635" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>采购助手</div><small id="mode">本地核对模式　·　不会修改购物车</small></div></header>
+<style>
+.demo .real,.demo #phone,.demo #files,.demo #download,.demo #bind{display:none!important}
+.demo #mode{color:#e6f5bb}
+.demo .demoOnly{display:flex}
+.demoOnly{display:none}
+#demoInfo{background:#e4eee7;border-radius:9px;margin:16px 0;padding:12px 16px}
+#demoInfo p{flex:1;min-width:235px}
+#shopActions{border-top:1px solid var(--line);padding:12px 20px;gap:12px}
+#shopActions span{flex:1;min-width:185px}
+#cartDialog{padding:0;width:860px;max-width:min(96vw,860px);overflow:hidden}
+#cartDialog[open]{display:flex;flex-direction:column;max-height:92vh}
+.cartHead,.cartFoot{padding:18px 23px;background:#fff}
+.cartHead{border-bottom:1px solid var(--line)}
+.cartHead .row{flex-wrap:nowrap}
+.cartHead h2{overflow-wrap:anywhere}
+.cartFoot{border-top:1px solid var(--line);box-shadow:0 -4px 16px #1232}
+.cartFoot .tools{flex-wrap:wrap;margin-left:auto}
+#cartBody{overflow:auto;min-height:90px;padding:0 23px 8px;overscroll-behavior:contain}
+#cartBody article{padding:17px 0;border-bottom:1px solid var(--line)}
+#cartBody article:last-child{border-bottom:0}
+#cartBody h3{overflow-wrap:anywhere}
+#cartBody p{margin:6px 0}
+.cartOption{display:flex;gap:12px;align-items:center;margin-top:8px;border-radius:9px;
+  border:1px solid var(--line);color:var(--ink);padding:11px 13px;cursor:pointer;font-size:14px}
+.cartOption:has(input:checked){border-color:#27846a;background:#f3faf6}
+#cartBody input[type=radio]{width:17px;height:17px;padding:0;margin:0;flex:none;vertical-align:middle;accent-color:var(--green)}
+.cartOption .parts{flex:1;min-width:0;overflow-wrap:anywhere}
+.cartOption .money{white-space:nowrap;color:var(--green);font-size:16px;font-weight:600}
+.cartOption small{display:block;margin-top:4px}
+.cartOption .tag{margin-left:7px}
+.muted strong{color:var(--ink)}
+#cartStatus{margin-top:6px;font-size:13px;color:var(--green)}
+#cartTotal{overflow-wrap:anywhere}
+#cartTotal strong{font-size:18px;color:var(--green)}
+#cartError{color:#8f4216}
+.progress{height:4px;background:#e7eae7}
+.progress span{display:block;height:4px;background:#298262;transition:width .2s}
+@media(max-width:640px){.cartHead,.cartFoot{padding:12px}#cartBody{padding:0 12px}.cartOption{gap:6px;padding:9px}.cartOption .money{font-size:14px}.cartFoot .tools{margin:0}.cartFoot{gap:7px}.cartFoot button{padding:7px 11px}}
+</style>
+<header><div><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#d8f193"/><path d="M8 16h20l-2 11H10zM13 19l3-10m7 10L20 9m-4 13h4" stroke="#164635" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>采购助手</div><small id="mode">本机工作台</small></div></header>
 <main>
 <div class="row"><h1>分店采购清单</h1><div class="tools">
-<a href="https://fxghsedi.fxscm.net/cldEdi/pc/#/main/restaurantOrders" target="_blank" rel="noreferrer" class="btn">餐企订单 ↗</a><button class="online" id="files">选择导出文件</button><button class="online" id="phone">读取快驴页面</button><button class="main online" id="download">下载今日未处理订单</button></div></div>
-<p id="source" class="muted"></p><div id="note" role="status"></div><nav id="stores" aria-label="本批次的门店"></nav>
+<a href="https://fxghsedi.fxscm.net/cldEdi/pc/#/main/restaurantOrders" target="_blank" rel="noreferrer" class="btn real">餐企订单 ↗</a><button class="online" id="demoToggle">离线演练</button><button class="online" id="files">选择导出文件</button><button class="online" id="phone">读取快驴页面</button><button class="main online" id="download">下载今日未处理订单</button></div></div>
+<p id="source" class="muted"></p>
+<div id="demoInfo" class="row demoOnly"><p><b>离线演练</b>　使用示例订单和独立的模拟购物车。选择门店后，可逐条预览或批量演练。</p><button id="resetDemo">重置演练</button></div>
+<div id="note" role="status"></div><nav id="stores" aria-label="本批次的门店"></nav>
 <section class="panel" id="list">
 <div class="filters"><div class="tools"><h3 id="lineTitle"></h3><button class="link online" id="bind">绑定门店</button></div>
 <div class="tools"><div class="tabs" id="filters"><button class="active" data-type="all">全部</button><button data-type="normal">常规</button><button data-type="extra">补货</button></div>
 <input type="search" aria-label="搜索品项" placeholder="搜索品项或关键词" id="search"></div></div>
+<div class="row online" id="shopActions"><span id="shopHint" class="muted"></span><div class="tools"><button id="cartStores">全部门店预览</button><button class="main" id="cartBatch">预览加购</button></div></div>
 <div class="wrap"><table><thead><tr><th>原行号</th><th>订货品项</th><th>需求量</th><th>快驴搜索词</th><th>类型</th><th class="action online">操作</th></tr></thead><tbody id="items"></tbody></table></div>
 </section>
 <footer class="muted">比价规则　同规格按订货单位折算，买过的商品贵 5% 以内优先选用。超过 5% 或无法按整包采购时，交由人工确认。</footer></main>
 <dialog id="dialog"><div class="row"><h2 id="caption"></h2><button class="close" aria-label="关闭" id="close">×</button></div><div id="dialogBody"></div><div id="feedback" role="alert"></div></dialog>
+<dialog id="cartDialog" aria-labelledby="cartTitle">
+  <div class="cartHead">
+    <div class="row"><h2 id="cartTitle"></h2><button id="closeCart" class="close" aria-label="关闭加购预览">×</button></div>
+    <div id="cartStore" class="muted"></div>
+    <div id="cartStatus" role="status"></div>
+  </div>
+  <div class="progress"><span id="cartProgress"></span></div>
+  <div id="cartBody"></div>
+  <div class="cartFoot row">
+    <div id="cartTotal"></div>
+    <div class="tools"><button id="cartCancel">取消</button><button class="main" id="cartGo">开始预览</button></div>
+    <div id="cartError" role="alert" hidden></div>
+  </div>
+</dialog>
 <script>
 const initial=/*DATA*/null;
 const $=id=>document.getElementById(id), dialog=$('dialog'), body=$('dialogBody');
 let plan=initial.plan, index=0, type='all', current=null, version=0;
+let demoMode=initial.demoOnly;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 if(!initial.token){document.body.className='offline';$('mode').textContent='离线预览　·　未连接购物车'}
 function shop(){return plan.stores[index]}
@@ -61,11 +118,19 @@ function render(){
  $('stores').innerHTML=plan.stores.map((s,i)=>'<button class="shop '+(i===index?'selected':'')+'" aria-pressed="'+(i===index)+'" data-shop="'+i+'"><h2>'+esc(s.org)+'<strong>'+s.lines.length+' <small>条</small></strong></h2><p class="muted">'+esc(s.warehouse)+'</p>'+(s.app?'<span class="tag">快驴　'+esc(s.app)+'</span>':'<span class="warn">待绑定快驴门店</span>')+'</button>').join('');
  $('bind').textContent=shop().app?'修改绑定':'绑定门店';renderRows()
 }
-function renderRows(){
+function visibleRows(){
  const keyword=$('search').value.trim().toLowerCase();
- const rows=shop().lines.filter(x=>(type==='all'||x.restock===(type==='extra'))&&[x.name,x.query].join(' ').toLowerCase().includes(keyword));
+ return shop().lines.filter(x=>(type==='all'||x.restock===(type==='extra'))&&[x.name,x.query].join(' ').toLowerCase().includes(keyword));
+}
+function renderRows(){
+ const rows=visibleRows();
  $('lineTitle').textContent=shop().org+' · '+rows.length+' 条';
- $('items').innerHTML=rows.map(x=>'<tr><td>'+x.row+'</td><td>'+esc(x.name)+(x.duplicate?' <span class="warn">同名多行</span>':'')+'</td><td>'+esc(x.qty)+' '+esc(x.unit)+'</td><td class="muted">'+esc(x.query)+'</td><td>'+(x.restock?'<span class="tag">补货</span>':'<small>常规</small>')+'</td><td class="action online"><button class="link" data-row="'+x.row+'">选品比价</button></td></tr>').join('')||'<tr><td colspan="6">没有符合条件的品项</td></tr>';
+ $('cartBatch').textContent='本店预览 · '+rows.length+' 条';
+ $('cartBatch').disabled=!rows.length || !shop().app;
+ $('cartStores').hidden=plan.stores.length<2;
+ $('cartStores').disabled=!plan.stores.some(s=>s.app);
+ $('shopHint').textContent=shop().app?'本店预览使用当前筛选结果。全部门店预览使用整张清单。':'请先绑定快驴门店，再预览本店商品。';
+ $('items').innerHTML=rows.map(x=>'<tr><td>'+x.row+'</td><td>'+esc(x.name)+(x.duplicate?' <span class="warn">同名多行</span>':'')+'</td><td>'+esc(x.qty)+' '+esc(x.unit)+'</td><td class="muted">'+esc(x.query)+'</td><td>'+(x.restock?'<span class="tag">补货</span>':'<small>常规</small>')+'</td><td class="action online"><button class="link real" data-row="'+x.row+'">选品比价</button><button class="link" data-cart="'+x.row+'" '+(shop().app?'':'disabled')+'>预览加购</button></td></tr>').join('')||'<tr><td colspan="6">没有符合条件的品项</td></tr>';
 }
 function reset(){type='all';$('search').value='';for(const b of $('filters').children)b.classList.toggle('active',b.dataset.type===type);render()}
 $('stores').onclick=e=>{const b=e.target.closest('button');if(b){index=+b.dataset.shop;reset()}};
@@ -107,6 +172,7 @@ async function loadPhone(inCompare){
 }
 $('phone').onclick=()=>loadPhone(false);
 $('items').onclick=e=>{
+ if(e.target.dataset.cart){openCart(shop().lines.filter(x=>x.row===+e.target.dataset.cart));return}
  if(!e.target.dataset.row)return;
  current=shop().lines.find(x=>x.row===+e.target.dataset.row);
  popup('选品比价 · '+current.name,'<p>'+esc(shop().org)+'　需求 <b>'+esc(current.qty)+' '+esc(current.unit)+'</b>　搜索词 <b>'+esc(current.query)+'</b></p><p class="muted">只比较你核对过的商品。请按当前门店的实付整份价填写，确认后再勾选。</p><div class="tools"><button id="get">从手机读取候选</button><button id="manual">手动添加候选</button></div><div id="phoneData"></div><form id="comparison"><div id="candidates"></div><p><button class="main">按 5% 规则比价</button></p></form><div id="result"></div>');
@@ -120,5 +186,6 @@ $('items').onclick=e=>{
   $('result').innerHTML='<p><b>'+esc(quote.reason)+'</b></p>'+quote.offers.map(q=>'<div class="result">'+(q.sku===quote.suggested?'<b>建议选用　</b>':'')+esc(q.title)+'　'+(q.bought?'买过':'')+'<br>'+(q.reason?esc(q.reason):'¥'+esc(q.unit_price)+'/'+esc(current.unit)+'　× '+esc(current.qty)+' '+esc(current.unit)+'　共 '+q.packs+' 份 · ¥'+esc(q.total))+'</div>').join('');
  };
 };
+/*CART_UI*/
 render();
 </script></html>

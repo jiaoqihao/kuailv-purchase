@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from .android import PACKAGE, Screen
+from .android import PACKAGE, Node, Screen
 
 
 _SELECTION = re.compile(r"(?:选择|切换)(?:收货地址|配送地址|地址|门店|店铺)")
@@ -16,6 +16,34 @@ _INCOMPLETE = re.compile(
 
 def _label(text: str) -> str:
     return unicodedata.normalize("NFKC", text).strip()
+
+
+def picker_target(page: Screen, expected: str) -> tuple[Node | None, bool]:
+    """只在地址列表内匹配全名。列表下面可能同时有上一个门店的背景页面。"""
+    nodes = page.nodes
+    titles = [i for i, n in enumerate(nodes) if _SELECTION.fullmatch(_label(n.text))]
+    if page.package != PACKAGE or not expected.strip() or len(titles) != 1:
+        return None, False
+    rows = nodes[titles[0]+1:]
+    end = next((i for i, node in enumerate(rows)
+                if node.text in {"没有更多了", "管理", "去结算", "综合排序", "\ue058"}), len(rows))
+    rows = rows[:end]
+    matches = [i for i, node in enumerate(rows) if _label(node.text) == _label(expected)]
+    if len(matches) != 1:
+        return None, False
+    idx = matches[0]
+    target = rows[idx]
+    markers = [n for n in rows if n.text in {"\ue01c", "\ue01e"}]
+    # 观察到的版本在门店名称前显示单选图标和“总 / 分”标记。
+    before = [n for n in rows[max(0,idx-2):idx] if n.text not in {"分", "总"}]
+    icon = before[-1].text if before else ""
+    checked = [m for m in markers if m.text == "\ue01c"]
+    if markers:
+        active = (len(checked) == 1 and icon == "\ue01c"
+                  and before[-1].center[0] < target.center[0])
+    else:
+        active = target.selected and sum(n.selected for n in rows) == 1
+    return target, active
 
 
 def store_check(page: Screen, expected: str) -> dict:

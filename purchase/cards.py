@@ -25,6 +25,17 @@ class Card:
                      bought=self.bought, approved=approved)
 
 
+@dataclass(frozen=True)
+class CardLocation:
+    """Indices refer to the original labels, including empty or background nodes."""
+    card: Card
+    name: str
+    supplier: str
+    title_index: int
+    spec_index: int
+    end_index: int
+
+
 _NUMBER = r"[0-9]{1,7}(?:\.[0-9]{1,4})?"
 _UNIT = r"市斤|斤|千克|公斤|公克|克|kg|g|件|箱|瓶|袋|个|包|盒|桶|罐|份|枚|只"
 _SIZE = re.compile(rf"({_NUMBER})\s*({_UNIT})", re.I)
@@ -35,7 +46,9 @@ _BADGE = re.compile(
     r"瑕疵率\s*[<≤]?\s*\d+%|长\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?cm(?:以上|以下)?", re.I
 )
 _RANGE = re.compile(rf"[¥￥]({_NUMBER}[-~至]{_NUMBER}/({_UNIT}))", re.I)
-_MINE = {"买过", "我买过"}
+_MINE = {"买过", "我买过", "最近买过", "昨天买过", "今天买过", "前天买过", "本店买过"}
+_OUT = {"缺货", "已售罄", "无货", "暂时售罄", "售罄", "已下架", "补货中"}
+_BUTTONS = {"加入购物车", "加入采购车", "加购", "增加", "减少", "+", "＋", "−", "－", "-"}
 _PRICE = re.compile(rf"[¥￥]\s*({_NUMBER})(?:\s*/\s*({_UNIT}))?", re.I)
 _RATE = re.compile(rf"/\s*({_UNIT})", re.I)
 _TOTAL = re.compile(rf"共\s*[¥￥]\s*({_NUMBER})")
@@ -52,6 +65,7 @@ def _is_title(text: str) -> bool:
         and text not in {"同行都在买", "购物车", "切换门店", "首页", "搜索", "加入购物车",
                          "进店", "常买清单", "全部规格", "选规格", "帮我挑", "筛选"}
         and not _PRIVATE.search(text)
+        and text not in _OUT | _BUTTONS
         and not any(mark in text for mark in ("¥", "￥", "月售", "回购", "买过"))
         and not _SIZE.fullmatch(text) and not _MULTI.fullmatch(text)
     )
@@ -84,46 +98,48 @@ def _read_price(fields: list[str], size: Decimal | None, unit: str) -> tuple[Dec
     return amount, ""
 
 
-def _active_labels(texts: tuple[str, ...]) -> list[str]:
+def _active_range(labels: list[str]) -> tuple[int, int]:
     """A search overlay can expose the entire home screen behind its own labels."""
-    labels = [text.strip() for text in texts if text.strip()]
     if "综合排序" not in labels:
-        return labels
+        return 0, len(labels)
     start = labels.index("综合排序") + 1
     if "筛选" not in labels[start:]:
-        return []
+        return 0, 0
     start = labels.index("筛选", start) + 1
     for end in range(start, len(labels)):
         if labels[end] in {"帮我挑", "首页", "常买清单", "综合排序", "全部", "商品分类", "筛选"}:
-            return labels[start:end]
-    return labels[start:]
+            return start, end
+    return start, len(labels)
 
 
-def _with_supplier(title: str, labels: list[str], start: int) -> str:
+def _supplier(labels: list[str], start: int) -> tuple[str, int]:
     # The supplier is immediately before 进店 and must belong to this card.
     for i in range(start, min(start + 10, len(labels))):
         if _SALES.fullmatch(labels[i]) or "\ue000" <= labels[i][0] <= "\uf8ff":
             break
         if labels[i] == "进店":
             if i > start and _is_title(labels[i - 1]):
-                return f"{title}（{labels[i - 1]}）"
+                return labels[i - 1], i
             break
-    return title
+    return "", start
 
 
-def read_cards(texts: tuple[str, ...]) -> list[Card]:
-    """Accept only local title / sales / known specification / price patterns."""
-    labels = _active_labels(texts)
+def locate_cards(texts: tuple[str, ...]) -> list[CardLocation]:
+    """Resolve the supplier, title and each price row within the active results."""
+    entries = [(i, text.strip()) for i, text in enumerate(texts) if text.strip()]
+    start, stop = _active_range([text for _, text in entries])
+    entries = entries[start:stop]
+    labels = [text for _, text in entries]
     cards = []
     for i, text in enumerate(labels):
         if not _SALES.fullmatch(text):
             continue
         left, right = i - 1, i + 1
-        while left >= 0 and (labels[left] in _MINE or _BADGE.fullmatch(labels[left])):
+        while left >= 0 and (labels[left] in _MINE | _OUT or _BADGE.fullmatch(labels[left])):
             left -= 1
         if left < 0 or not _is_title(labels[left]):
             continue
-        while right < len(labels) and (labels[right] in _MINE or _BADGE.fullmatch(labels[right])):
+        while right < len(labels) and (labels[right] in _MINE | _OUT or _BADGE.fullmatch(labels[right])):
             right += 1
         if right >= len(labels):
             continue
@@ -133,15 +149,19 @@ def read_cards(texts: tuple[str, ...]) -> list[Card]:
             end = labels.index("选规格", right, right + 4)
             interval = _RANGE.fullmatch("".join(labels[right:end]))
             if interval:
-                title = _with_supplier(labels[left], labels, end + 1)
-                bought = any(label in _MINE for label in labels[left+1:right])
-                cards.append(Card(title, interval[1], None, None, interval[2].lower(),
-                                  bought, "请点选规格，确认包装数量和整包总价"))
+                supplier, last = _supplier(labels, end + 1)
+                name = labels[left]
+                title = f"{name}（{supplier}）" if supplier else name
+                bought = any(label in _MINE for label in labels[max(0,left-1):right])
+                reason = "商品缺货" if _OUT.intersection(labels[left:last]) else "请点选规格，确认包装数量和整包总价"
+                card = Card(title, interval[1], None, None, interval[2].lower(), bought, reason)
+                cards.append(CardLocation(card, name, supplier, entries[left][0],
+                                          entries[end][0], entries[min(last, len(entries)-1)][0]))
                 continue
         # Expanded cards share a supplier after all the consecutive pack prices.
         # Consume each price once and only continue at an adjacent specification.
         variants = []
-        bought = any(label in _MINE for label in labels[left+1:right])
+        bought = any(label in _MINE for label in labels[max(0,left-1):right])
         while right < len(labels):
             spec = labels[right]
             parsed = _SIZE.fullmatch(spec)
@@ -158,11 +178,25 @@ def read_cards(texts: tuple[str, ...]) -> list[Card]:
             end = min(pos + 4, len(labels))
             fields = labels[pos:end]
             price, problem = _read_price(fields, size, unit)
-            variants.append((spec, price, size, unit, bought or pos > right + 1, reason or problem))
+            variants.append((right, spec, price, size, unit, bought or pos > right + 1, reason or problem))
             right = end - len(fields)
             if price is None:
                 break
+            # A stepper replaces the add icon after the first tap.
+            while right < len(labels) and (labels[right] in _BUTTONS or labels[right].isdigit()
+                                            or re.fullmatch(r"(?:数量[：:]?|[×xX])\d+", labels[right])):
+                right += 1
         if variants:
-            title = _with_supplier(labels[left], labels, right)
-            cards.extend(Card(title, *variant) for variant in variants)
+            supplier, last = _supplier(labels, right)
+            name = labels[left]
+            title = f"{name}（{supplier}）" if supplier else name
+            out = _OUT.intersection(labels[left:last])
+            for index, spec, price, size, unit, history, reason in variants:
+                card = Card(title, spec, price, size, unit, history, "商品缺货" if out else reason)
+                cards.append(CardLocation(card, name, supplier, entries[left][0],
+                                          entries[index][0], entries[min(last, len(entries)-1)][0]))
     return cards
+
+
+def read_cards(texts: tuple[str, ...]) -> list[Card]:
+    return [item.card for item in locate_cards(texts)]

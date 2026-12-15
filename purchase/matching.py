@@ -45,7 +45,9 @@ def _normalize(unit: str) -> str:
     return unit.strip().lower() if isinstance(unit, str) else ""
 
 
-def _pack_size(offer: Offer, unit: str) -> Fraction | None:
+def pack_size(offer: Offer, unit: str) -> Fraction | None:
+    """Return one pack in order units, or None for incompatible measurements."""
+    unit = _normalize(unit)
     source = _normalize(offer.unit)
     if source in _GRAMS and unit in _GRAMS:
         return Fraction(offer.size) * _GRAMS[source] / _GRAMS[unit]
@@ -68,7 +70,7 @@ def _quote(quantity: Decimal, unit: str, offer: Offer, duplicate: bool) -> Quote
         reasons.append("每包数量和价格必须是正数")
         return Quote(offer, None, None, None, "，".join(reasons))
 
-    size = _pack_size(offer, unit)
+    size = pack_size(offer, unit)
     if size is None:
         reasons.append("单位无法换算或包装规格无效")
         return Quote(offer, None, None, None, "，".join(reasons))

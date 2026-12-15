@@ -20,6 +20,14 @@ class Node:
     text: str = field(repr=False)
     bounds: tuple[int, int, int, int] = field(repr=False)
     kind: str = field(repr=False)
+    enabled: bool = True
+    selected: bool = False
+    focused: bool = False
+
+    @property
+    def center(self) -> tuple[int, int]:
+        x1, y1, x2, y2 = self.bounds
+        return (x1 + x2) // 2, (y1 + y2) // 2
 
 
 @dataclass(frozen=True)
@@ -124,11 +132,16 @@ def parse_screen(xml: str | bytes) -> Screen:
                 texts.append(value)
         label = node.get("text", "").strip() or node.get("content-desc", "").strip()
         bounds = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
-        if label and bounds:
+        kind = node.get("class", "").rsplit(".", 1)[-1]
+        if (label or kind == "EditText") and bounds:
             x1, y1, x2, y2 = map(int, bounds.groups())
             if x1 < x2 and y1 < y2:
-                kind = node.get("class", "").rsplit(".", 1)[-1]
-                labels.append(Node(label, (x1, y1, x2, y2), kind))
+                labels.append(Node(
+                    label, (x1, y1, x2, y2), kind,
+                    enabled=node.get("enabled", "true") == "true",
+                    selected=node.get("selected") == "true" or node.get("checked") == "true",
+                    focused=node.get("focused") == "true",
+                ))
     return Screen(package, tuple(texts), len(nodes), tuple(labels))
 
 
