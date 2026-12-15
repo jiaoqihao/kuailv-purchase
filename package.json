@@ -1,0 +1,12 @@
+{
+  "name": "kuailv-purchase",
+  "version": "0.1.0",
+  "private": true,
+  "description": "餐企订单导出、分店核对与快驴商品比价助手",
+  "dependencies": {
+    "playwright": "^1.56.1"
+  },
+  "scripts": {
+    "test": "node --test tests/edi.test.cjs"
+  }
+}

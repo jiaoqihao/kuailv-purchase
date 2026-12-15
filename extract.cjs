@@ -1,0 +1,151 @@
+'use strict';
+const {assertSite,check,ordersUrl,Notice}=require('./edi.cjs');
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const {setTimeout:pause}=require('node:timers/promises');
+function pageIsOrders(page){
+  assertSite(page.url());
+  check(new URL(page.url()).hash.split('?')[0]===new URL(ordersUrl).hash,'当前不在餐企订单页，已停止');
+}
+function iso(value){
+  const m=/^(\d{4})\s*[-年/]\s*(\d{1,2})\s*[-月/]\s*(\d{1,2})\s*日?(?:\s+\d\d:\d\d(?::\d\d)?)?$/.exec(value.trim());
+  return m ? m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0') : '';
+}
+async function filters(page,day,edit=false){
+  pageIsOrders(page);
+  const select=page.locator('input.el-input__inner[placeholder="请选择"]:visible');
+  for(const [i,value] of ['未处理','订货日期'].entries()){
+    const field=select.nth(i);
+    if(edit && await field.inputValue()!==value){
+      await field.click();
+      await page.locator('.el-select-dropdown:visible').getByText(value,{exact:true}).click();
+    }
+    check(await field.inputValue()===value,'请检查订单状态和日期类型');
+  }
+  for (const prompt of ['请输入订货企业','请输入订货机构','请输入收货机构','请输入订单编号']){
+    const field=page.getByPlaceholder(prompt,{exact:true});
+    if(edit && await field.inputValue()) await field.fill('');
+    check((await field.inputValue()).trim()==='','网页保留了其他筛选条件，已暂停');
+  }
+  const start=page.getByPlaceholder('开始日期',{exact:true}), end=page.getByPlaceholder('结束日期',{exact:true});
+  if(edit && (iso(await start.inputValue())!==day||iso(await end.inputValue())!==day)){
+    await start.click();
+    const panel=page.locator('.el-date-range-picker:visible');
+    const left=panel.locator('.el-date-range-picker__content.is-left');
+    const title=(await left.locator('.el-date-range-picker__header').innerText()).replace(/\s/g,'');
+    const [year,month,number]=day.split('-').map(Number);
+    check(new RegExp('^'+year+'年0?'+month+'月$').test(title),'日历月份与今天不一致，未选取其他月份');
+    const cell=left.locator('td.available:not(.prev-month):not(.next-month):not(.disabled)').filter({hasText:new RegExp('^\\s*'+number+'\\s*$')});
+    await cell.click();await cell.click();
+    await panel.waitFor({state:'hidden'});
+  }
+  check(iso(await start.inputValue())===day && iso(await end.inputValue())===day,'网页日期未锁定为今天，已取消导出');
+}
+function parseGrid({headers,rows,total,current},day,number){
+  const fields=['订单单号','订货日期','订单状态'].map(label=>{
+    check(headers.filter(x=>x===label).length===1,'餐企订单表头变化，无法核对订单号、订货日期和状态');
+    return headers.indexOf(label);
+  });
+  check(Number.isInteger(total)&&total>=0&&current===number,'无法核对订单总数或当前页码');
+  check((total===0)===(rows.length===0)&&rows.length<=total,'订单行数与分页信息不符');
+  const ids=rows.map(({values})=>{
+    const [id,date,state]=fields.map(i=>values[i]||'');
+    check(id && iso(date)===day && state==='未处理','网页出现缺少单号、日期不符或已处理的订单，已停止');
+    return id;
+  });
+  check(ids.length===new Set(ids).size,'同一页出现重复订单号，已停止');
+  return {ids,total};
+}
+async function grid(page){
+  const table=page.locator('.el-table:visible').filter({has:page.locator('th').filter({hasText:'订单单号'})});
+  const headers=(await table.locator('.el-table__header-wrapper th:not(.gutter)').allInnerTexts()).map(x=>x.trim());
+  const tr=table.locator('.el-table__body-wrapper tbody tr.el-table__row');
+  const rows=await tr.evaluateAll(els=>els.map(row=>({
+    values:Array.from(row.cells,c=>c.innerText.trim()),
+    selected:!!row.querySelector('input[type=checkbox]:checked,.el-checkbox.is-checked')
+  })));
+  const pager=page.locator('.el-pagination:visible');
+  const totalText=await pager.locator('.el-pagination__total').innerText();
+  const match=/共\s*(\d+)\s*条/.exec(totalText);
+  const current=Number((await pager.locator('.el-pager .active').first().innerText()).trim());
+  return {headers,rows,total:match?Number(match[1]):NaN,current,table,tr,pager};
+}
+async function waitGrid(page,day,number){
+  await page.waitForLoadState('networkidle',{timeout:7000}).catch(()=>{});
+  let last='',stable=0,issue;
+  for(let i=0;i<25;i++){
+    await pause(200);
+    pageIsOrders(page);
+    if(await page.locator('.el-loading-mask:visible').count()){stable=0;continue;}
+    try{
+      const data=await grid(page);
+      const info=parseGrid(data,day,number);
+      const key=JSON.stringify(info);
+      stable=key===last?stable+1:0;last=key;
+      if(stable>=(info.total===0?6:2))return {...data,...info};
+    }catch(e){
+      if(!(e instanceof Notice))throw e;
+      issue=e;stable=0;
+    }
+  }
+  throw issue||new Notice('查询结果尚未稳定，请稍后重试');
+}
+async function exportOne(page,view,day,number,directory){
+  const {ids,tr,table}=view;
+  if(!view.rows.every(r=>r.selected)){
+    check(!view.rows.some(r=>r.selected),'发现残留的勾选记录，请重新查询');
+    const box=table.locator('.el-table__header-wrapper th .el-checkbox:visible');
+    if(await box.count()===1)await box.click();
+    else for(let i=0;i<ids.length;i++)await tr.nth(i).locator('.el-checkbox').click();
+  }
+  await filters(page,day);
+  const again=await grid(page);
+  const now=parseGrid(again,day,number);
+  check(now.total===view.total&&JSON.stringify(now.ids)===JSON.stringify(ids)&&again.rows.every(x=>x.selected),
+    '勾选后列表有变化或未全选，已停止');
+  pageIsOrders(page);
+  await page.getByText('导出',{exact:true}).click();
+  const modal=page.locator('.el-message-box:visible,.el-dialog:visible').filter({hasText:/是否确定导出所选单据[?？]?/});
+  await modal.waitFor({state:'visible'});
+  const ok=modal.getByRole('button',{name:'确定',exact:true});
+  pageIsOrders(page);
+  const [download]=await Promise.all([page.waitForEvent('download',{timeout:45000}),ok.click()]);
+  check(/\.xlsx$/i.test(download.suggestedFilename()),'导出结果并非 Excel 清单');
+  const file='batch-'+number+'.xlsx';
+  await download.saveAs(path.join(directory,file));
+  return {file,ids};
+}
+async function download(page,day,directory,setStage=()=>{}){
+  check(/^\d{4}-\d\d-\d\d$/.test(day),'订货日期格式错误');
+  await filters(page,day,true);
+  setStage('查询当天未处理订单');
+  await page.getByText('查询',{exact:true}).click();
+  const pages=[], seen=new Set();
+  let expected;
+  for(let number=1;;number++){
+    setStage('核对第'+number+'页订单');
+    const view=await waitGrid(page,day,number);
+    await filters(page,day);
+    if(expected===undefined)expected=view.total;
+    check(view.total===expected,'导出期间订单总数发生变化，请重新下载');
+    if(!expected)break;
+    for(const id of view.ids){
+      check(!seen.has(id),'分页之间出现重复订单，已停止');seen.add(id);
+    }
+    check(seen.size<=expected,'分页记录超出网页订单数');
+    setStage('导出第'+number+'页勾选订单');
+    pages.push(await exportOne(page,view,day,number,directory));
+    if(seen.size===expected)break;
+    const next=view.pager.locator('button.btn-next');
+    check(await next.isEnabled(),'下一页不可用，未保存不完整清单');
+    if((await grid(page)).rows.every(r=>r.selected)){
+      const box=view.table.locator('.el-table__header-wrapper th .el-checkbox:visible');
+      if(await box.count()===1)await box.click();
+      else for(let i=0;i<view.ids.length;i++)await view.tr.nth(i).locator('.el-checkbox').click();
+    }
+    await next.click();
+  }
+  check(seen.size===expected,'订单导出未完成');
+  await fs.writeFile(path.join(directory,'manifest.json'),JSON.stringify({day,pages}),{flag:'wx'});
+}
+module.exports={download,iso,parseGrid};

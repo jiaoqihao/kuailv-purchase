@@ -1,0 +1,158 @@
+"""当天订单下载桥接及本地分页包验收。所有页面核对成功后才保存文件。"""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from itertools import count
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from zipfile import BadZipFile, ZipFile
+
+from .orders import OrderLine, load_orders
+from .verify import verify_download
+
+
+_ZONE = timezone(timedelta(hours=8))
+_SCRIPT = Path(__file__).resolve().parents[1] / "edi.cjs"
+_MANIFEST = "manifest.json"
+
+
+def _error_message(directory: Path) -> str:
+    try:
+        msg = (directory / "error.txt").read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError):
+        msg = ""
+    # 只转达下载器生成的简短中文说明，绝不显示 Node 堆栈、网址或原始日志。
+    if (len(msg) <= 240 and re.search(r"[一-龥]", msg)
+            and not re.search(r"[\r\n\t<>\\/@]|[0-9]{6,}|[A-Za-z0-9_-]{24,}", msg)):
+        return msg
+    return "订单下载失败，请检查网页登录状态后重试"
+
+
+def _run_download(directory: Path, day: str, login: bytes = b"") -> None:
+    try:
+        result = subprocess.run(
+            ["node", str(_SCRIPT), day, str(directory)], shell=False, timeout=600, input=login,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("订单下载超时，请检查网页登录状态后重试") from None
+    except OSError:
+        raise ValueError("无法启动下载器，请检查 Node.js 是否已安装") from None
+    if result.returncode or (directory / "error.txt").exists():
+        raise ValueError(_error_message(directory))
+
+
+def _manifest(data: bytes, today: str | None = None) -> tuple[str, dict[str, list[str]]]:
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        raise ValueError("无法读取下载清单") from None
+    if (not isinstance(doc, dict) or not isinstance(doc.get("day"), str)
+            or not isinstance(doc.get("pages"), list)):
+        raise ValueError("下载清单格式错误")
+    if today is not None and doc["day"] != today:
+        raise ValueError("下载清单日期与今天不一致")
+    if not doc["pages"]:
+        raise ValueError("今天暂无未处理订单" if today else "分页文件没有订单")
+    pages = {}
+    for i, page in enumerate(doc["pages"], 1):
+        # 文件名只由当前页码生成，不直接拼接清单中的路径。
+        name = f"batch-{i}.xlsx"
+        if not isinstance(page, dict) or page.get("file") != name or not isinstance(page.get("ids"), list):
+            raise ValueError("下载清单的页码、文件名或订单列表有误")
+        pages[name] = page["ids"]
+    return doc["day"], pages
+
+
+def _verify_pages(day: str, pages: dict[str, list[str]], read) -> list[OrderLine]:
+    lines = []
+    seen = set()
+    for name, ids in pages.items():
+        page = verify_download(BytesIO(read(name)), day, ids)
+        page_ids = {line.order_id for line in page}
+        if seen & page_ids:
+            raise ValueError("不同页面含有重复订单，请重新核对网页列表")
+        seen.update(page_ids)
+        for line in page:
+            lines.append(replace(line, row=len(lines) + 2))
+    return lines
+
+
+def load_batch(path: Path) -> list[OrderLine]:
+    """仅读取原始 XLSX 或本程序保存的分页 ZIP，不解压到磁盘。"""
+    path = Path(path)
+    if path.suffix.lower() == ".xlsx":
+        return load_orders(path)
+    if path.suffix.lower() != ".zip":
+        raise ValueError("请选择订货清单 XLSX 或分页 ZIP 文件")
+    try:
+        with ZipFile(path) as archive:
+            names = archive.namelist()
+            if len(set(names)) != len(names) or _MANIFEST not in names:
+                raise ValueError("分页文件缺少清单或含重复文件")
+            day, pages = _manifest(archive.read(_MANIFEST))
+            if set(names) != {_MANIFEST, *pages}:
+                raise ValueError("分页文件与下载清单不一致")
+            return _verify_pages(day, pages, archive.read)
+    except (BadZipFile, OSError, RuntimeError, KeyError, EOFError):
+        raise ValueError("无法读取分页文件，请重新下载") from None
+
+
+def _publish(folder: Path, stamp: str, files: dict[str, bytes], manifest: bytes) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    suffix = ".xlsx" if len(files) == 1 else ".zip"
+    temp = tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False)
+    staged = Path(temp.name)
+    try:
+        with temp:
+            if suffix == ".xlsx":
+                temp.write(files["batch-1.xlsx"])
+            else:
+                with ZipFile(temp, "w") as archive:
+                    archive.writestr(_MANIFEST, manifest)
+                    for name, data in files.items():
+                        archive.writestr(name, data)
+        # Windows 的 rename 和 POSIX 的 link 均不会替换已存在的目标。
+        for i in count(1):
+            extra = "" if i == 1 else f"-{i}"
+            dest = folder / f"餐企订单-{stamp}{extra}{suffix}"
+            try:
+                if os.name == "nt":
+                    staged.rename(dest)
+                else:
+                    os.link(staged, dest)
+                return dest
+            except FileExistsError:
+                continue
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def fetch_today(folder: Path, login: bytes = b"") -> Path:
+    """只接受本次运行在 UTC+8 当天生成并逐页验收通过的文件。"""
+    day = datetime.now(_ZONE).date().isoformat()
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        _run_download(directory, day, login)
+        try:
+            manifest = (directory / _MANIFEST).read_bytes()
+            _, pages = _manifest(manifest, day)
+            if {p.name for p in directory.glob("batch-*.xlsx")} != set(pages):
+                raise ValueError("下载文件与清单页数不一致，请重新下载")
+            files = {name: (directory / name).read_bytes() for name in pages}
+        except OSError:
+            raise ValueError("未收到完整的下载清单和分页文件，请重新下载") from None
+        _verify_pages(day, pages, files.__getitem__)
+        now = datetime.now(_ZONE)
+        if now.date().isoformat() != day:
+            raise ValueError("下载期间已跨日，请重新下载今天的订单")
+        try:
+            return _publish(Path(folder), now.strftime("%Y-%m-%d-%H%M%S"), files, manifest)
+        except OSError:
+            raise ValueError("订单已核对，但保存失败，请检查目标文件夹权限和磁盘空间") from None
