@@ -12,6 +12,7 @@ from purchase.simulation import VirtualDevice
 from purchase.cards import locate_cards
 from purchase.checkout import cart_shipment, Item
 from purchase.cart_screen import CartRow, CartView
+from purchase import advisor
 from purchase.history import History
 from purchase.snapshots import ManualCarts
 
@@ -445,3 +446,14 @@ class DirectTests(unittest.TestCase):
         card = Product.from_card(locate_cards(labels)[0])
         self.assertEqual((card.quality, card.sales, card.price), ("普通", 17000, D("5.23")))
 
+    def test_advisor_failure_never_sends(self):
+        self.pipe.advisor_key = "fixture"
+        with patch("purchase.advisor.ask", side_effect=[{"query": "大土豆"}, {"ok": False}]):
+            status = self.pipe.process(self.plan, lambda *_: None)
+        self.assertIn("DeepSeek", status[1])
+        self.assertEqual(ManualCarts(self.pipe.root).pending(), [])
+        self.pipe.session.ship.assert_not_called()
+        with patch("purchase.advisor.ask", side_effect=[{"query": "大土豆"}, {"ok": True}]):
+            status = self.pipe.process(self.plan, lambda *_: None)
+        self.assertEqual(status[0], "done", status)
+        self.assertEqual(sum(self.phone.counts.values()), 1)

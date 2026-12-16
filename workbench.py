@@ -184,6 +184,7 @@ class Home:
     def __init__(self, mode, adb, limit, order_only=None):
         self.token = secrets.token_urlsafe(24)
         self.mode = mode
+        self.api_key=advisor.environment_key() if mode=="interactive" else ""
         self.limit = limit
         self.history=History(DATA,mode=="rehearsal")
         self.carts = ManualCarts(DATA) if mode == "interactive" else None
@@ -193,6 +194,7 @@ class Home:
             return Pipeline(DATA, DOWNLOADS, adb, mode=selected, limit=limit, order_only=order_only)
         self.scanner = Scanner(create_runner, payments=mode in ("production", "rehearsal"),
                                interactive=mode=="interactive")
+        self.scanner.get_key=lambda:self.api_key
 
     def html(self):
         init = json.dumps(dict(token=self.token, mode=self.mode, direct=self.mode=="interactive", dailySchedule=True, quantityRule=2, recordDelete=True, cartSnapshot=True, order=self.order_only, limit=str(self.limit or "")))
@@ -224,6 +226,25 @@ class Home:
                 entry["sources"].append(org + ("" if warehouse == "*" else " · " + warehouse)
                                         + ("（" + "、".join(excluded) + "跳过，人工处理）" if excluded else ""))
             return {"stores": list(listing.values())}
+        if action=="deepseek" and self.mode=="interactive":
+            op=data.get("op")
+            key=data.get("key") or ""
+            if not isinstance(key,str) or (key and not re.fullmatch(r"[A-Za-z0-9_.-]{12,200}",key)):
+                raise ValueError("API Key 格式不正确")
+            if op=="test":
+                if not (key or self.api_key):
+                    raise ValueError("请先填写 API Key")
+                advisor.suggest(key or self.api_key,"大土豆（测试用）","大土豆")
+            elif op in ("save","clear"):
+                with self.scanner.lock:
+                    if self.scanner.state["running"] or self.scanner.state["scheduled"]:
+                        raise ValueError("先关闭定时扫描并等待采购完成")
+                    if op=="save" and not key:
+                        raise ValueError("请填写 API Key")
+                    self.api_key=key if op=="save" else ""
+            else:
+                raise ValueError("未知操作")
+            return dict(self.scanner.status(),configured=bool(self.api_key))
         if action == "start":
             return self.scanner.start()
         if action == "delete-record":
