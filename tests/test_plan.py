@@ -38,6 +38,15 @@ class PlanTests(unittest.TestCase):
             self.assertFalse(line["duplicate"])
             self.assertEqual(plan.price_preview(line, [self.low])["suggested"], "low")
 
+    def test_configured_orders_share_store_and_exclude_warehouse(self):
+        mapping={("甲部门","*"):"酒店", ("乙部门","*"):"酒店", ("甲部门","外地仓"):""}
+        with patch.object(plan,"local_stores",return_value=mapping):
+            rows=self.prepare(replace(self.a,ordering_org="甲部门"),
+                replace(self.a,ordering_org="乙部门",row=3),
+                replace(self.a,ordering_org="甲部门",row=4,warehouse="外地仓（总仓）"))["stores"]
+        self.assertEqual([s["app"] for s in rows],["酒店","酒店",""])
+        self.assertTrue(rows[-1]["excluded"])
+
     def test_binding_conflict_preserves_previous_assignments(self):
         key_a, key_b = plan.site_key(self.a), plan.site_key(self.b)
         plan.bind(self.db, key_a, " 快驴东店 ")

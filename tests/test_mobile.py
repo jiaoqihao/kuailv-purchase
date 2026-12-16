@@ -113,6 +113,44 @@ class CartReadingTests(unittest.TestCase):
             with self.assertRaisesRegex(Review, "重叠"):
                 read_full_cart(head, "演练店", (), Mock(side_effect=[head, broken]))
 
+    def test_reuse_only_the_verified_full_address(self):
+        address = "示例街道十号楼二层厨房"
+        cart = frame("\ue058", address, "\ue059", "管理", "购物车为空")
+        picker = frame("\ue058", address, "\ue059", "管理", "选择收货地址", "\ue01c", "分",
+                       "示例门店", "苏州市"+address+"（期望送达时间10:00）", "没有更多了")
+        nodes = list(picker.nodes)
+        nodes[5] = replace(nodes[5], bounds=(10, 410, 50, 470))
+        picker = replace(picker, page=replace(picker.page, nodes=tuple(nodes)))
+        phone = Mock()
+        shop = MobileShop(phone, "示例门店")
+        with patch.object(shop, "_open_picker", return_value=picker) as open_picker, \
+                patch.object(shop, "_read", return_value=cart):
+            self.assertEqual(shop._ensure_store(cart, False), cart)
+            self.assertEqual(shop._ensure_store(cart, False), cart)
+            self.assertEqual(open_picker.call_count, 1)
+            changed = frame("\ue058", "另一条街道二十号楼二层厨房", "\ue059", "管理", "购物车为空")
+            open_picker.side_effect = RuntimeError("重新核实")
+            with self.assertRaisesRegex(RuntimeError, "重新核实"):
+                shop._ensure_store(changed, False)
+            self.assertEqual(open_picker.call_count, 2)
+
+    def test_hidden_vendor_only_uses_unique_order_evidence(self):
+        from purchase.packing import sku_for
+        from purchase.device import Review
+        v=frame("购物车","管理","明天上午达","明天06:00-10:00送达","甘蓝圆白菜 普通",
+                "5斤","|","¥0.77/斤","\\ue007","¥","3.85","/袋","1","同行都在买")
+        nodes=list(v.nodes)
+        nodes[-2]=replace(nodes[-2],kind="EditText")
+        v=replace(v,page=replace(v.page,nodes=tuple(nodes)))
+        key=sku_for("甘蓝圆白菜 普通","商户甲","5斤")
+        other=sku_for("甘蓝圆白菜 普通","商户乙","5斤")
+        for proof in [{}, {key:("商户甲","4.00")}, {key:("商户甲","3.85"),other:("商户乙","3.85")}]:
+            with self.assertRaises(Review):
+                cart_view(v,"甲店",evidence=proof)
+        result=cart_view(v,"甲店",evidence={key:("商户甲","3.85")})
+        self.assertEqual(result.quantities,{key:1})
+        self.assertEqual(str(result.rows[0].price),"3.85")
+
     def test_empty_with_recommendations(self):
         v = frame(
             "购物车为空，快来选购吧", "去选购", "同行都在买", "供应商：示例甲", "小白菜", "5斤", "×2"

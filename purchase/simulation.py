@@ -96,6 +96,7 @@ class VirtualDevice:
         self.query = ""
         self.opened = set()
         self.trace = []
+        self.all_selected = False
         self._targets = {}
 
     @property
@@ -119,7 +120,11 @@ class VirtualDevice:
         self._node("购物车", 20, 96)
         self._node("当前门店：" + self.current, 260, 96, 520)
         self._node("\ue059", 810, 96, 66, ("picker",))
-        self._node("管理", 900, 96, 130)
+        managing = self.state in ("manage", "delete_prompt")
+        if managing:
+            self._node("退出管理", 900, 96, 130, ("cart",))
+        else:
+            self._node("管理", 900, 96, 130, ("manage",))
         top = 250
         if not self.counts:
             self._node("购物车为空，快来选购吧", 210, top, 600)
@@ -130,8 +135,17 @@ class VirtualDevice:
                 self._node("供应商：" + product.supplier, 50, top, 575)
                 self._node(product.name, 60, top + 62, 370)
                 self._node(product.spec, 440, top + 62)
+                self._node("包价"+number(product.price)+"/份",600,top+62)
                 self._node("数量：" + str(self.counts[product.sku]), 800, top + 62)
                 top += 148
+        if managing:
+            self._node("全选", 102, 2220, 110, ("select_all",), selected=str(self.all_selected).lower())
+            self._node("删除", 849, 2220, 100, ("delete_prompt",))
+            if self.state == "delete_prompt":
+                self._node(f"确认要删除这{len(self.counts)}种商品么？", 240, 940, 600)
+                self._node("取消", 250, 1120, 100, ("manage",))
+                self._node("删除", 730, 1120, 100, ("clear",))
+            return
         self._node("去选购", 300, top + 115, 260, ("home",))
         self._node("同行都在买", 50, top + 260)
         self._node("去结算", 790, 2110, 260, ("forbidden",))
@@ -149,8 +163,8 @@ class VirtualDevice:
             if first.bought:
                 self._node("昨天买过", 320, top, 172)
             self._node(first.name, 510, top, 480)
-            self._node("普通", 345, top + 76)
-            self._node("月售2000+", 345, top + 150)
+            self._node(first.quality or {0:"普通",1:"超低客诉·口碑好货",2:"优质"}[first.grade], 345, top + 76)
+            self._node(f"月售{first.sales or 2000}+", 345, top + 150)
             top += 240
             if len(variants) > 1 and family not in self.opened:
                 rates = [v.price / v.size for v in variants]
@@ -189,7 +203,7 @@ class VirtualDevice:
     def capture(self) -> Frame:
         self._root = ET.Element("hierarchy", rotation="0")
         self._targets = {}
-        if self.state == "cart":
+        if self.state in {"cart", "manage", "delete_prompt"}:
             self._cart()
         elif self.state == "picker":
             self._node("选择收货地址", 100, 90, 500)
@@ -219,7 +233,14 @@ class VirtualDevice:
             raise AssertionError("演练发现计划外点击")
         self.trace.append(action)
         kind = action[0]
-        if kind == "plus":
+        if kind == "clear":
+            assert self.state == "delete_prompt" and self.all_selected
+            self.counts.clear()
+            self.all_selected = False
+            self.state = "cart"
+        elif kind == "select_all":
+            self.all_selected = not self.all_selected
+        elif kind == "plus":
             self.counts[action[1]] += 1
         elif kind == "choose":
             self.current = action[1]
@@ -251,4 +272,7 @@ class VirtualDevice:
         self.trace.append(("scroll", forward))
 
     def image(self):
+        if self.state == "manage":
+            from PIL import Image
+            return Image.new("RGB", (self.width, self.height), "white")
         raise Review("演练页面没有可识别的加号")

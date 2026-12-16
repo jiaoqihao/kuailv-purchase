@@ -139,11 +139,13 @@ $('search').oninput=renderRows;
 $('download').onclick=async()=>{
  const button=$('download');button.disabled=true;
  plan=null;index=0;render();
- $('note').textContent='正在获取今日全部未处理订单，包含零金额订单。请在新开的 Chrome 窗口登录，完成后程序会自动核对订单号和订货日期。';
- $('files').disabled=$('phone').disabled=true;
+ $('note').textContent='正在查询今天的未处理订单。若 Chrome 显示登录页，请在该窗口登录一次。助手会自动继续，请勿关闭或操作订单页。';
+ $('files').disabled=$('phone').disabled=$('demoToggle').disabled=true;
  try{plan=await api('download');reset()}
- catch(e){$('note').textContent=e.message+'。当前没有载入历史采购清单。'}
- finally{button.disabled=$('files').disabled=$('phone').disabled=false}
+ catch(e){$('note').textContent=e.message==='今天暂无未处理订单'
+   ? '登录成功，查询完成。按北京时间今天的「订货日期」筛选，未处理订单为 0 条。保留 Chrome 窗口，稍后可直接重查。其他日期的订单请手动导出后点击「选择导出文件」。'
+   : e.message+'。当前没有载入历史采购清单。'}
+ finally{button.disabled=$('files').disabled=$('phone').disabled=$('demoToggle').disabled=false}
 };
 $('files').onclick=async()=>{
  const files=await api('files');popup('选择导出文件','<p>按下载目录中的修改时间排序。也可以将文件拖到启动脚本上。</p>'+files.map((f,i)=>'<div class="row box"><span>'+esc(f)+'</span><button data-file="'+i+'">读取</button></div>').join('')+(files.length?'':'未找到导出文件'));

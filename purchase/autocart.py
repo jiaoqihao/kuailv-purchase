@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 import secrets
 import sqlite3
@@ -14,8 +16,8 @@ from .cart_screen import CartView
 from .device import Device, Review
 from .ledger import Ledger, Progress, request_hash, source_key
 from .mobile import MobileShop
-from .packing import Bundle, choices, clean, exact_name, suggestion
-from .plan import fingerprint
+from .packing import Bundle, automatic_choice, choices, clean, exact_name, suggestion
+from .plan import configured_store, fingerprint, local_stores, number
 
 
 @contextmanager
@@ -42,6 +44,7 @@ class Preview:
     revision: int
     comparison: str
     allow_switch: bool = False
+    automatic: bool = False
 
 
 def _context(plan: dict, store: dict, line: dict) -> str:
@@ -49,7 +52,16 @@ def _context(plan: dict, store: dict, line: dict) -> str:
 
 
 def _price_list(options: list[Bundle]) -> str:
-    return fingerprint(sorted((option.signature, option.bought) for option in options))
+    return fingerprint(
+        sorted(
+            (
+                option.signature,
+                option.bought,
+                [(p.product.quality, p.product.sales) for p in option.packs],
+            )
+            for option in options
+        )
+    )
 
 
 def _conflicts(cart: CartView, line: dict, bundle: Bundle, state: Progress | None) -> bool:
@@ -78,26 +90,36 @@ class CartWorkflow:
         self.connect = connect
         self.lock_path = lock_path
         self.pending: dict[str, Preview] = {}
+        self.order_shop = None
+
+    def shop_for(self, device, store):
+        if self.order_shop and self.order_shop.device is device and self.order_shop.store == store:
+            return self.order_shop
+        return MobileShop(device, store)
 
     def _lock(self):
         return device_lock(self.lock_path) if self.lock_path else nullcontext()
 
     def _remember(self, draft: Preview) -> str:
         now = time.monotonic()
-        self.pending = {
-            k: v for k, v in self.pending.items() if v.expires > now and v.key != draft.key
-        }
+        self.pending = {k: v for k, v in self.pending.items() if v.expires > now and v.key != draft.key}
         token = secrets.token_urlsafe(24)
         self.pending[token] = draft
         return token
 
     def invalidate(self) -> None:
         self.pending.clear()
+        self.order_shop = None
 
     def _validate(self, plan: dict, store: dict, line: dict) -> str:
         if not store["app"].strip():
             raise Review("请先绑定完整的快驴门店名")
-        if self.lock_path:
+        if store.get("excluded"):
+            raise Review("该仓库需人工处理，禁止自动采购")
+        if store.get("configured"):
+            if configured_store(local_stores(), store["org"], store["warehouse"]) != store["app"]:
+                raise Review("本机门店配置已变化，请重新导入订单")
+        elif self.lock_path:
             saved = self.ledger.db.execute(
                 "SELECT name FROM sites WHERE key=?", (store["key"],)
             ).fetchone()
@@ -111,30 +133,55 @@ class CartWorkflow:
             raise Review("该商品在当前门店有多行记录，请先核对合并数量")
         return key
 
-    def preview(self, plan: dict, store: dict, line: dict, *, multi_store=False) -> dict:
+    def prepare_order(self, plan, store, lines, *, protect_phone=False):
+        with self._lock():
+            keys = [self._validate(plan, store, line) for line in lines]
+            self.order_shop = MobileShop(self.connect(), store["app"])
+            self.order_shop.evidence = self.ledger.evidence(keys)
+            if any(self.ledger.get(key) for key in keys):
+                return "已有本单加购记录，保留购物车并逐项复核"
+            cleared = self.order_shop.prepare_cart(protect_phone=protect_phone)
+            return "已清空目标门店购物车并核对空车" if cleared else "目标门店购物车为空"
+
+    def preview(
+        self,
+        plan: dict,
+        store: dict,
+        line: dict,
+        *,
+        multi_store=False,
+        automatic=False,
+        resume_cart=False,
+    ) -> dict:
         key = self._validate(plan, store, line)
         with self._lock():
             device = self.connect()
-            shop = MobileShop(device, store["app"])
+            shop = self.shop_for(device, store["app"])
             cart = shop.cart(switch=True)
             state = self.ledger.verify(key, request_hash(store, line), cart.quantities)
-            if state and state.done:
+            if state and state.done and not resume_cart:
                 return {"status": "already", "message": "已处理过该订单行，购物车数量与上次回读一致"}
-            products = shop.search(line["query"])
-            options = choices(line, products)
+            products = shop.search(line["query"], line=line if automatic else None)
+            options = choices(line, products, round_up=automatic)
             comparison = _price_list(options)
             before = cart.quantities
             cart = shop.cart({p.supplier for p in products})
             if cart.quantities != before:
                 raise Review("搜索期间购物车发生变化，请重新预览")
             if state:
+                if automatic and (not options or options[0].signature != state.signature):
+                    raise Review("当前最优方案与已加购记录不一致")
                 options = [o for o in options if o.signature == state.signature]
                 if not options:
                     raise Review("上次只完成了部分加购，原规格或价格已变化，请人工核对")
             eligible = [o for o in options if not _conflicts(cart, line, o, state)]
             if options and not eligible:
                 raise Review("购物车已有同名商品，已保留原数量，请人工核对")
-            selected, reason = suggestion(line, eligible)
+            if automatic and options and options[0] not in eligible:
+                raise Review("最低价商品与购物车冲突，已暂停")
+            selected, reason = (automatic_choice if automatic else suggestion)(line, eligible)
+            if automatic and selected and not state:
+                eligible = [eligible[0]]
             if not eligible:
                 return {"status": "review", "message": reason, "visible": len(products)}
             if state:
@@ -150,13 +197,27 @@ class CartWorkflow:
                     state.revision if state else 0,
                     comparison,
                     allow_switch=multi_store,
+                    automatic=automatic,
                 )
             )
             return {
-                "status": "ready",
+                "status": "confirmed" if state and state.done else "ready",
                 "ticket": ticket,
                 "message": reason,
-                "options": [option.info() for option in eligible],
+                "options": [
+                    dict(
+                        option.info(),
+                        nearest_packs=[
+                            dict(sku=pack.product.sku, count=pack.count,
+                                 size=number(Decimal(size.numerator) / Decimal(size.denominator)))
+                            for pack in option.packs
+                            for size in [pack.product.size_in(line["unit"])]
+                        ] if automatic and abs(amount - Fraction(line["qty"])) * 5 > Fraction(line["qty"]) else [],
+                        supplied=number(Decimal(amount.numerator) / Decimal(amount.denominator)),
+                    )
+                    for option in eligible
+                    for amount in [option.supplied(line["unit"])]
+                ],
                 "selected": selected,
                 "receipt": _receipt(state, eligible[0]) if state else [],
             }
@@ -179,7 +240,7 @@ class CartWorkflow:
             device = self.connect()
             if device.identity != draft.device_id:
                 raise Review("手机连接已变化，请重新预览")
-            shop = MobileShop(device, store["app"])
+            shop = self.shop_for(device, store["app"])
             suppliers = {p.product.supplier for p in option.packs}
             cart = shop.cart(suppliers, switch=draft.allow_switch and enter_store)
             request = request_hash(store, line)
@@ -191,8 +252,8 @@ class CartWorkflow:
             if state and state.done:
                 return {"status": "already", "message": "该行已完成"}
             # 重新搜索，不能使用预览时的旧位置或旧价格。
-            current = shop.search(line["query"])
-            if _price_list(choices(line, current)) != draft.comparison:
+            current = shop.search(line["query"], line=line if draft.automatic else None)
+            if _price_list(choices(line, current, round_up=draft.automatic)) != draft.comparison:
                 raise Review("商品价格、购买标记或库存已变化，请重新预览")
             target = next(
                 p.product for p in option.packs if cart.quantities.get(p.product.sku, 0) < p.count
@@ -202,6 +263,7 @@ class CartWorkflow:
                 if draft.expires <= time.monotonic():
                     raise Review("加购预览已过期，请重新预览")
                 self.ledger.reserve(draft.key, request, option, target.sku, cart.quantities, state)
+                shop.evidence.update(self.ledger.evidence([draft.key]))
 
             try:
                 shop.add_one(line["query"], target, reserve)
@@ -226,6 +288,7 @@ class CartWorkflow:
                     draft.expires,
                     checked.revision,
                     draft.comparison,
+                    automatic=draft.automatic,
                 )
             )
             return {

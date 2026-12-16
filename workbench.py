@@ -13,16 +13,20 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from purchase import android
+from purchase import android, advisor
 from purchase.autocart import CartWorkflow
 from purchase.cards import read_cards
 from purchase.device import Review, UsbDevice
 from purchase.matching import Offer
 from purchase.mobile import active_layer
-from purchase.plan import bind, open_db, prepare, price_preview
+from purchase.plan import bind, local_stores, private_dir, open_db, prepare, price_preview
 from purchase.stores import store_check
-from purchase.download import fetch_today
+from purchase.download import DownloadSession, fetch_today
 from purchase.simulation import VirtualDevice, sample_plan
+from purchase.pipeline import Pipeline
+from purchase.scanner import Scanner
+from purchase.history import History
+from purchase.snapshots import ManualCarts
 
 ROOT = Path(__file__).resolve().parent
 DOWNLOADS = Path.home() / "Downloads"
@@ -62,6 +66,7 @@ class Desk:
     def __init__(self, db, path=None, adb=None, downloads=DOWNLOADS, *, demo_only=False):
         self.db = db
         self.folder = downloads
+        self.download_session = DownloadSession()
         self.adb = adb
         self.demo_only = demo_only
         self.plan = prepare(db, path) if path and not demo_only else None
@@ -128,7 +133,7 @@ class Desk:
         if action == "download":
             self.live.invalidate()
             self.plan = None
-            self.plan = prepare(self.db, fetch_today(self.folder))
+            self.plan = prepare(self.db, fetch_today(self.folder, session=self.download_session))
             return self.plan
         if action == "files":
             return [p.name for p in exports(self.folder)]
@@ -151,6 +156,8 @@ class Desk:
         if store is None:
             raise ValueError("门店不在当前批次中")
         if action == "bind":
+            if store.get("configured"):
+                raise ValueError("该机构使用已确认的本机配置，请核对门店配置表")
             name = data["name"].strip()
             bind(self.db, store["key"], name)
             self.live.invalidate()
@@ -171,6 +178,64 @@ class Desk:
         html = (ROOT / "desk.html").read_text("utf-8")
         script = (ROOT / "cart-ui.js").read_text("utf-8")
         return html.replace("/*CART_UI*/", script).replace("/*DATA*/null", data)
+
+
+class Home:
+    def __init__(self, mode, adb, limit, order_only=None):
+        self.token = secrets.token_urlsafe(24)
+        self.mode = mode
+        self.limit = limit
+        self.history=History(DATA,mode=="rehearsal")
+        self.carts = ManualCarts(DATA) if mode == "interactive" else None
+        self.order_only=order_only
+        def create_runner():
+            selected = "direct" if mode == "interactive" else mode
+            return Pipeline(DATA, DOWNLOADS, adb, mode=selected, limit=limit, order_only=order_only)
+        self.scanner = Scanner(create_runner, payments=mode in ("production", "rehearsal"),
+                               interactive=mode=="interactive")
+
+    def html(self):
+        init = json.dumps(dict(token=self.token, mode=self.mode, direct=self.mode=="interactive", dailySchedule=True, quantityRule=2, recordDelete=True, cartSnapshot=True, order=self.order_only, limit=str(self.limit or "")))
+        return (ROOT / "home.html").read_text("utf-8").replace("/*DATA*/null", init)
+
+    def dispatch(self, action, data):
+        if not isinstance(data,dict):
+            raise ValueError("参数格式有误")
+        if action == "manual-paid" and self.carts:
+            self.carts.confirm(data.get("order"), data.get("ticket"))
+            with self.scanner.lock:
+                self.scanner.lock.notify_all()
+            action = "status"
+        if action == "status":
+            status = dict(self.scanner.status(),configured=bool(self.api_key))
+            if self.carts:
+                status["manualCarts"] = self.carts.pending()
+            return status
+        if action == "stores" and self.mode == "interactive":
+            path = private_dir() / "addresses.json"
+            rows = json.loads(path.read_text("utf-8-sig")) if path.is_file() else []
+            listing = {r["app"]: dict(app=r["app"], address=r["address"], sources=[]) for r in rows}
+            mapping = local_stores()
+            for (org, warehouse), app in mapping.items():
+                if not app:
+                    continue
+                entry = listing.setdefault(app, dict(app=app, address="", sources=[]))
+                excluded = [w for (o,w),target in mapping.items() if o == org and not target]
+                entry["sources"].append(org + ("" if warehouse == "*" else " · " + warehouse)
+                                        + ("（" + "、".join(excluded) + "跳过，人工处理）" if excluded else ""))
+            return {"stores": list(listing.values())}
+        if action == "start":
+            return self.scanner.start()
+        if action == "delete-record":
+            return self.history.delete(data.get("batch"), data.get("id"))
+        if action == "records":
+            records = self.history.records(data.get("offset",0))
+            return self.carts.annotate(records) if self.carts else records
+        if action == "decide":
+            return self.scanner.decide(data.get("ticket"),data.get("accept"))
+        if action == "schedule":
+            return self.scanner.schedule(data.get("scan_time"), data.get("enabled"))
+        raise ValueError("无效操作")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -224,11 +289,35 @@ def main():
     parser.add_argument("--html", type=Path, help="只导出可离线打开的分店预览")
     parser.add_argument("--phone", action="store_true", help="只读检查快驴控件和可识别商品")
     parser.add_argument("--demo", action="store_true", help="仅使用内存中的演练订单和模拟手机")
+    parser.add_argument("--rehearsal", action="store_true", help="使用隔离网页、模拟手机和模拟余额演练全流程")
+    parser.add_argument("--interactive",action="store_true",help="仅人工付款，加购核验后按购物车快照回填并发货")
+    parser.add_argument("--production", action="store_true", help="正式下单、余额支付和发货，必须指定单笔限额")
+    parser.add_argument("--order-only",help="只允许指定订单号进入正式流程")
+    parser.add_argument("--max-total", type=Decimal, help="正式模式单笔实付上限（元，含运费）")
+    parser.add_argument("--review", action="store_true", help="打开原分店核对工作台")
     args = parser.parse_args()
+    if sum(map(bool,[args.demo,args.production,args.rehearsal,args.review,args.interactive])) > 1 or (
+            (args.production or args.rehearsal or args.interactive) and (args.phone or args.html or args.file)):
+        parser.error("请只选择一种工作模式")
+    if args.order_only is not None and (not args.production or not re.fullmatch("[A-Za-z0-9_-]{1,80}",args.order_only)):
+        parser.error("--order-only 仅适用于正式模式，请指定单个订单号")
+    if args.production and (args.max_total is None or not args.max_total.is_finite() or args.max_total<=0):
+        parser.error("正式模式需要用 --max-total 指定单笔实付上限（元）")
+    if args.max_total is not None and not args.production:
+        parser.error("--max-total 仅用于正式模式")
     if args.demo and (args.phone or args.html or args.file):
         parser.error("--demo 使用独立示例清单，请单独运行")
     if args.phone:
         print(json.dumps(read_phone([], args.adb), ensure_ascii=False, default=str))
+        return
+    if not (args.demo or args.review or args.file or args.html):
+        mode = "rehearsal" if args.rehearsal else "production" if args.production else "interactive" if args.interactive else "cart"
+        with HTTPServer(("127.0.0.1", args.port), Handler) as http:
+            http.desk = Home(mode, args.adb, args.max_total,args.order_only)
+            try:
+                serve(http,args.no_browser)
+            finally:
+                http.desk.scanner.close()
         return
     source = None if args.demo else args.file or next(iter(exports()), None)
     if args.html:
@@ -252,17 +341,23 @@ def main():
         db = open_db(DATA / "local.sqlite3")
     with HTTPServer(("127.0.0.1", args.port), Handler) as http:
         http.desk = Desk(db, source, args.adb, demo_only=args.demo)
-        url = f"http://127.0.0.1:{http.server_port}/"
-        print(f"快驴采购助手  {url}  关闭此窗口可退出。", flush=True)
-        if not args.no_browser:
-            webbrowser.open(url)
         try:
-            http.serve_forever()
-        except KeyboardInterrupt:
-            pass
+            serve(http,args.no_browser)
         finally:
+            http.desk.download_session.close()
             http.desk.demo_db.close()
             db.close()
+
+
+def serve(http,no_browser):
+    url = f"http://127.0.0.1:{http.server_port}/"
+    print(f"快驴采购助手  {url}  关闭此窗口可退出。", flush=True)
+    if not no_browser:
+        webbrowser.open(url)
+    try:
+        http.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

@@ -18,6 +18,47 @@ def _label(text: str) -> str:
     return unicodedata.normalize("NFKC", text).strip()
 
 
+def match_store(org: str, warehouse: str, names: list[str]) -> str:
+    """保留分店号、方位等区分信息，只有唯一的完整主名称匹配才自动绑定。"""
+    def key(text):
+        return re.sub(r"[\s()·_\-【】\[\]]", "", _label(text)).casefold()
+
+    def core(text):
+        return re.sub(r"(?:综合体|门店|分店|餐厅|厨房|后厨|仓库|总仓|店)$", "", key(text))
+
+    names = [n for n in names if n.strip() and not _INCOMPLETE.search(_label(n))]
+    for wanted in (org, warehouse):
+        matches = [n for n in names if key(n) == key(wanted)]
+        if matches:
+            return matches[0] if len(matches) == 1 else ""
+    root = core(org)
+    if len(root) < 3:
+        return ""
+    # 机构经常使用“地名 + 综合体”，快驴门店则在地名前后带品牌和酒店名称。
+    matches = [n for n in names if core(n)==root or
+               (root in core(n) and (len(root)>=4 or key(org).endswith("综合体"))
+                and not re.search(r"\d",core(n).replace(root,"")))]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def picker_names(page: Screen) -> list[str]:
+    if page.package != PACKAGE:
+        return []
+    nodes = page.nodes
+    titles = [i for i,n in enumerate(nodes) if _SELECTION.fullmatch(_label(n.text))]
+    if len(titles) != 1:
+        return []
+    result = []
+    for i in range(titles[0]+1, len(nodes)-1):
+        if nodes[i].text in {"管理", "去结算", "没有更多了"}:
+            break
+        if nodes[i].text in {"\ue01c", "\ue01e"}:
+            j = i + (2 if nodes[i+1].text in {"分","总"} else 1)
+            if j < len(nodes) and nodes[j].kind == "TextView":
+                result.append(nodes[j].text)
+    return result
+
+
 def picker_target(page: Screen, expected: str) -> tuple[Node | None, bool]:
     """只在地址列表内匹配全名。列表下面可能同时有上一个门店的背景页面。"""
     nodes = page.nodes

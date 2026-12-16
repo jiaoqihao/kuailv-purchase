@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+from threading import Timer
 from zipfile import BadZipFile, ZipFile
 
 from .orders import OrderLine, load_orders
@@ -19,6 +21,7 @@ from .verify import verify_download
 _ZONE = timezone(timedelta(hours=8))
 _SCRIPT = Path(__file__).resolve().parents[1] / "edi.cjs"
 _MANIFEST = "manifest.json"
+_NODE = str(_SCRIPT.with_name("node.exe")) if getattr(sys, "frozen", False) else "node"
 
 
 def _error_message(directory: Path) -> str:
@@ -36,7 +39,7 @@ def _error_message(directory: Path) -> str:
 def _run_download(directory: Path, day: str, login: bytes = b"") -> None:
     try:
         result = subprocess.run(
-            ["node", str(_SCRIPT), day, str(directory)], shell=False, timeout=600, input=login,
+            [_NODE, str(_SCRIPT), day, str(directory)], shell=False, timeout=600, input=login,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -46,6 +49,76 @@ def _run_download(directory: Path, day: str, login: bytes = b"") -> None:
         raise ValueError("无法启动下载器，请检查 Node.js 是否已安装") from None
     if result.returncode or (directory / "error.txt").exists():
         raise ValueError(_error_message(directory))
+
+
+class DownloadSession:
+    """每个工作台有一个按需启动的下载器，浏览器会话只在运行期间保留。"""
+
+    def __init__(self, *, mode="cart"):
+        if mode not in ("cart", "rehearsal", "production","direct"):
+            raise ValueError("未知的采购模式")
+        self.mode = mode
+        self.process = None
+
+    def close(self):
+        proc, self.process = self.process, None
+        if proc is None:
+            return
+        with proc:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def run(self, directory: Path, day: str) -> None:
+        if self.mode == "rehearsal":
+            from .rehearsal import workbook
+            workbook(directory, day)
+        self._request(directory, day)
+
+    def ship(self, document):
+        if self.mode == "cart":
+            raise ValueError("加购模式不允许同意或发货")
+        if self.mode=="direct" and (document.get("paid") is not False or document.get("basis")!="cart"):
+            raise ValueError("直接回填仅接受已核对的购物车数据")
+        with tempfile.TemporaryDirectory() as temp:
+            self._request(Path(temp), document["day"], document)
+
+    def _request(self, directory, day, shipment=None):
+        if self.process is None or self.process.poll() is not None:
+            self.close()
+            if shipment:
+                raise ValueError("登录窗口已退出，请人工核对已付款订单")
+            script = _SCRIPT.with_name("rehearsal.cjs") if self.mode == "rehearsal" else _SCRIPT
+            try:
+                self.process = subprocess.Popen(
+                    [_NODE, str(script), "--session", self.mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError:
+                raise ValueError("无法启动下载器，请检查 Node.js 是否已安装") from None
+        proc = self.process
+        deadline = Timer(600, proc.kill)
+        deadline.start()
+        try:
+            request = json.dumps({"day": day, "dir": str(directory), "shipment": shipment})
+            proc.stdin.write((request + "\n").encode("ascii"))
+            proc.stdin.flush()
+            result = proc.stdout.readline()
+        except OSError:
+            result = b""
+        finally:
+            expired = not deadline.is_alive()
+            deadline.cancel()
+        if result not in (b"ok\n", b"error\n"):
+            self.close()
+            raise ValueError("订单下载超时，请重试" if expired else "下载器已退出，请重新点击下载")
+        if result == b"error\n" or (directory / "error.txt").exists():
+            raise ValueError(_error_message(directory))
 
 
 def _manifest(data: bytes, today: str | None = None) -> tuple[str, dict[str, list[str]]]:
@@ -134,12 +207,15 @@ def _publish(folder: Path, stamp: str, files: dict[str, bytes], manifest: bytes)
         staged.unlink(missing_ok=True)
 
 
-def fetch_today(folder: Path, login: bytes = b"") -> Path:
+def fetch_today(folder: Path, login: bytes = b"", *, session: DownloadSession | None = None) -> Path:
     """只接受本次运行在 UTC+8 当天生成并逐页验收通过的文件。"""
     day = datetime.now(_ZONE).date().isoformat()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
-        _run_download(directory, day, login)
+        if session is None:
+            _run_download(directory, day, login)
+        else:
+            session.run(directory, day)
         try:
             manifest = (directory / _MANIFEST).read_bytes()
             _, pages = _manifest(manifest, day)

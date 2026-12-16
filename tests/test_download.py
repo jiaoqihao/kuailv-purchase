@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -27,6 +28,33 @@ def _manifest(*ids, day=DAY):
         "pages": [{"file": f"batch-{i}.xlsx", "ids": [identifier]}
                   for i, identifier in enumerate(ids, 1)],
     }
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 Node.js")
+class DownloadSessionTests(unittest.TestCase):
+    def test_reuse_after_empty_result_and_recover_after_exit(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        script = root / "模拟下载器.cjs"
+        script.write_text("""
+const fs = require('node:fs'), path = require('node:path');
+if(process.argv[2] !== '--session') process.exit(1);
+let count = 0;
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {day,dir} = JSON.parse(line);
+  if(++count === 2) process.exit(1);
+  fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify({day,pages:[]}));
+  console.log('ok');
+});
+""", encoding="utf-8")
+        with patch.object(download, "_SCRIPT", script):
+            session = download.DownloadSession()
+            self.addCleanup(session.close)
+            for message in ["今天暂无未处理订单", "下载器已退出", "今天暂无未处理订单"]:
+                with self.assertRaisesRegex(ValueError, message):
+                    download.fetch_today(root, session=session)
+            proc = session.process
+            session.close()
+            self.assertIsNotNone(proc.poll())
 
 
 class DownloadTests(unittest.TestCase):

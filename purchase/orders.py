@@ -26,11 +26,12 @@ class OrderLine:
     item_code: str = ""
     spec: str = ""
     order_date: str = ""
+    ordering_org: str = ""
 
 
 _HEADERS = ("入库仓库", "品项名称", "单位", "订货数量", "收货机构")
 _WIDE_REQUIRED = (*_HEADERS, "订单单号", "品项编码")
-_WIDE_COLUMNS = (*_WIDE_REQUIRED, "规格", "订货日期")
+_WIDE_COLUMNS = (*_WIDE_REQUIRED, "规格", "订货日期", "订货机构")
 
 
 def _identifier(value, title: str, location: str) -> str:
@@ -129,6 +130,7 @@ def _read_orders(workbook) -> list[OrderLine]:
                 unit=values["单位"].strip(),
                 quantity=_parse_quantity(values.get("订货数量"), location),
                 organization=values["收货机构"].strip(),
+                ordering_org=str(values.get("订货机构", "")).strip(),
                 order_id=_identifier(values.get("订单单号"), "订单单号", location) if wide else "",
                 item_code=_identifier(values.get("品项编码"), "品项编码", location) if wide else "",
                 spec=str(values.get("规格", "")).strip(),

@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>快驴采购助手</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#193830;background:#f4f6f2;font:15px/1.65 "Microsoft YaHei UI",sans-serif;--green:#076552;--gray:#60766e}
+header,main{width:min(940px,92%);margin:auto}header,header div,.row,.controls,.bar,li{display:flex;align-items:center}
+header,.row,.bar{justify-content:space-between}
+header{height:92px}header div{gap:12px;font-size:20px;font-weight:700;letter-spacing:.5px}
+svg{display:block}#mode{font-size:13px;border:1px solid #cbd9d0;border-radius:18px;padding:4px 13px;color:#45635a}
+#mode.live{color:#9d3418;background:#fff0df;border-color:#f6bd96}
+.hero{background:#0b4036;color:white;border-radius:24px;padding:44px 48px;position:relative;overflow:hidden}
+.hero:after{content:"";position:absolute;right:-140px;top:-370px;width:720px;height:720px;background:radial-gradient(circle,#25604f 1%,transparent 68%);pointer-events:none}
+#art{position:absolute;right:32px;top:6px;width:153px;z-index:1}
+h1{font-size:34px;letter-spacing:.8px;margin:0 0 6px;line-height:1.4}
+p{margin:0}#intro{color:#d5e6db;max-width:70%}
+.controls{margin-top:34px;gap:24px;flex-wrap:wrap;position:relative;z-index:2}
+button,input{font:inherit;border:none;color:inherit}
+button{border-radius:12px;display:flex;align-items:center;justify-content:center;gap:10px;min-width:188px;height:56px;cursor:pointer;background:#d3f58b;color:#153d30;font-size:18px;font-weight:700}
+button:hover{background:#e1ffa2}button:disabled{opacity:.7;cursor:wait}
+label{display:flex;align-items:center;gap:12px;font-size:16px}
+.input{display:flex;align-items:center;border:1px solid #799990;background:#16493e;border-radius:10px;overflow:hidden;height:50px;padding-right:12px;color:#c8ded5;font-size:14px}
+input{color:#fff;width:85px;height:100%;background:transparent;text-align:center;font-size:19px;font-weight:600;outline:none}
+.input:focus-within,button:focus-visible{outline:3px solid #90cf9d;outline-offset:3px}
+#hint{color:#b4cfc4;margin-top:14px;font-size:13px}#hint.error{color:#ffd591}
+section{background:#fff;border-radius:20px;margin-top:20px;border:1px solid #e1e8e2;padding:29px 36px 30px}
+h2{font-size:18px;margin:0}#time,small,footer{font-size:13px;color:var(--gray)}
+#message{font-size:17px;font-weight:600;margin:18px 0 25px;overflow-wrap:anywhere}
+#message.warn{color:#a25a0c}
+#manualCarts{background:#edf9ed;border:1px solid #acd8b6;color:#13553e;overflow-wrap:anywhere}
+#manualCarts article+article{border-top:1px solid #bdddc6;margin-top:20px;padding-top:20px}
+#manualCarts .row{gap:12px;flex-wrap:wrap;margin:10px 0}
+#manualCarts p{margin:6px 0}
+#manualCarts button{background:#076552;color:#fff;font-size:16px;padding:0 18px;height:44px}
+#manualCarts button:hover{background:#084b3a}
+#manualCarts small{display:block}
+.bar{align-items:flex-start;gap:4px}
+.step{flex:1;text-align:center;color:#71837e;font-size:14px;position:relative}
+.step i{width:30px;display:grid;place-items:center;height:30px;background:#f1f4f1;border-radius:50%;font:600 14px system-ui;margin:0 auto 6px;position:relative;z-index:1}
+.step:not(:last-child):after{content:"";position:absolute;height:2px;width:calc(100% - 34px);background:#e9eee9;left:calc(50% + 17px);top:14px}
+.step.on{color:var(--green);font-weight:bold}.step.on i{background:var(--green);color:white}.step.past:after{background:#85c4a8}
+ul{padding:10px 0 0;margin:22px 0 0;border-top:1px solid #e4eae6}ul:empty{display:none}li{align-items:baseline;color:#506961;font-size:14px;margin-top:7px;gap:20px}li small{font:13px ui-monospace,monospace}
+footer{text-align:center;margin:21px 8px}
+@media(max-width:800px){#art{width:149px;right:12px;top:8px}.hero{padding:30px}h1{font-size:29px}.controls{margin-top:27px}}
+@media(max-width:610px){header{height:75px}header div{font-size:17px;gap:7px}#mode{font-size:12px;padding:3px 9px}#art{display:none}#intro{max-width:none}h1{font-size:25px}.hero,section{padding:23px 20px;border-radius:16px}.controls{gap:18px}button,label{width:100%}label{justify-content:space-between}.step{font-size:12px}.step i{height:24px;width:24px;font-size:12px}.step:not(:last-child):after{top:11px}#time{font-size:12px}li{gap:10px}}
+[hidden]{display:none!important}
+#daily{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+#daily label{font-size:15px;color:#daede4}
+#scanTime{color-scheme:dark;height:48px;background:#16493e;border:1px solid #799990;border-radius:10px;width:134px;padding:0 10px;font-size:18px;font-variant-numeric:tabular-nums}
+#schedule{height:48px;min-width:0;background:transparent;color:#fff;font-size:16px;gap:10px}
+#schedule::after{content:"";width:44px;height:26px;border-radius:16px;background:radial-gradient(circle at 13px,#fff 9px,transparent 10px) #62847b}
+#schedule[aria-checked=true]::after{background:radial-gradient(circle at 31px,#16493e 9px,transparent 10px) #d3f58b}
+@media(max-width:610px){#daily{width:100%;justify-content:space-between;gap:8px}#daily label,#schedule{width:auto;font-size:14px;gap:6px}#scanTime{width:122px;padding:0 6px}}
+#confirm{background:#ffcf91;color:#5c3208}
+#bill{padding:20px;background:#fff7e7;border-radius:16px;margin-bottom:26px;overflow-wrap:anywhere}
+#bill p{margin-top:8px}#bill .controls{margin-top:15px;gap:12px}
+#cancel{background:white;border:1px solid #c1cec9;font-size:16px}
+#rule{margin-top:15px;font-size:14px;color:#d5e6db}
+details{padding:18px 0 14px;border-top:1px solid #e1e8e2;overflow-wrap:anywhere}
+summary{cursor:pointer;list-style:none}summary::after{content:'展开明细 ▾';color:#26725c;font-size:13px}
+details[open] summary::after{content:'收起明细 ▴'}
+summary b{font-size:16px}summary .row{gap:8px;flex-wrap:wrap}summary p{margin:7px 0;font-size:14px}
+.tag{display:inline-block;border-radius:6px;background:#e6f5ed;color:#086852;font-size:13px;padding:3px 9px}
+.warn .tag{background:#fff1cf;color:#8a4900}
+progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 8px}
+#bindings details{padding:0;border:0}
+#bindings summary{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;font-weight:700;font-size:18px}
+#bindings summary:after{margin-left:auto;font-weight:400}
+#bindings details>p{margin:8px 0}
+#stores .order{border-top:1px solid #e1e8e2;margin-top:10px;padding:14px 0 4px}
+#stores .order p{margin:4px 0}
+.purchase-entry{position:relative}
+.purchase-entry summary::after{display:block;padding-right:86px;line-height:32px}
+.purchase-entry button.remove-record{position:absolute;right:0;top:18px;height:32px;min-width:66px;width:auto;padding:0 12px;background:#fff;color:#a43524;border:1px solid #ebc8bf;border-radius:8px;font-size:14px}
+.purchase-entry button.remove-record:hover{background:#fff3ef}
+.purchase-entry summary .row{padding-right:78px;min-height:32px}
+#orders,#archive{margin-top:14px}
+#pager button{font-size:14px;height:36px;min-width:90px;background:#edf5ec;width:auto}
+#pager{gap:10px}#pager button:disabled{cursor:default;opacity:.45}
+#history{max-height:170px;overflow:auto}
+#ai{padding-top:20px;padding-bottom:20px}
+#ai .controls{margin-top:12px;gap:10px}
+#ai button{height:41px;min-width:80px;font-size:14px;padding:0 14px;color:#16493e;background:#ecf4ef}
+#ai #saveKey{background:#076552;color:white}
+#key{color:#163e33;background:#f4f6f2;border:1px solid #bdd2c7;border-radius:9px;flex:1;width:100%;min-width:160px;text-align:left;font:16px system-ui;padding:9px 14px}
+#key:focus{outline:2px solid #92bd9e}
+#ai small{display:block;margin-top:6px}
+@media(max-width:610px){#ai button{width:auto}#ai .controls{display:grid;grid-template-columns:repeat(3,1fr)}#key{grid-column:1/-1}}
+</style>
+<header><div><svg width="37" height="37" viewBox="0 0 40 40" fill="none"><rect width="40" height="40" fill="#0b493c" rx="12"/><path d="M9 16h22l-3 13H12zM14 17l4-8m8 8-4-8m-5 12v3m6-3v3" stroke="#d6f790" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>快驴采购助手</div><span id="mode"></span></header>
+<main>
+<section id="old" hidden><h2>此端口仍在运行旧版</h2><p>请打开<a id="newVersion">新版工作台</a>设置每日扫描时间。</p></section>
+<div class="hero">
+<svg id="art" viewBox="0 0 240 200" aria-hidden="true">
+<g fill="none" stroke="#4a7964" stroke-width="1.3"><circle cx="124" cy="103" r="83"/><circle cx="124" cy="103" r="97" stroke-dasharray="3 6"/></g>
+<g transform="rotate(8 130 120)"><path fill="#d6ecdb" d="M126 38h67v93l-9-6-9 6-10-6-10 6-10-6-10 6-9-6z"/><path stroke="#80ac97" stroke-width="4" d="M138 54h40m-40 12h31m-31 12h40"/></g>
+<path d="M94 116C48 110 43 75 73 81 39 39 84 28 98 72 101 34 140 59 111 92L105 113" fill="#93d483"/><path d="M100 120 84 61m11 36L70 88m22-4 19-11" stroke="#387c59" stroke-width="3" fill="none"/>
+<circle cx="146" cy="105" r="29" fill="#ffab68"/><path d="M149 83q-15-18-28-9 9 16 28 9" fill="#d4f48b"/>
+<path d="M50 113h144l-12 50q-2 8-10 8H73q-9 0-11-8Z" fill="#cdf18c"/><path stroke="#4a8a62" stroke-width="8" stroke-linecap="round" d="m88 134 2 19m31-19v19m33-19-2 19"/><rect x="42" y="105" rx="7" width="160" height="14" fill="#e7fcbb"/>
+<circle cx="188" cy="143" r="24" fill="#218466" stroke="#0e4539" stroke-width="4"/><path d="m177 144 7 7 14-16" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+<h1>今日采购</h1>
+<p id="intro"></p>
+<div class="controls">
+<button type="button" id="start"><svg width="21" height="21" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h3l3 12h11l3-9H6"/><circle cx="10" cy="20" r="1"/><circle cx="18" cy="20" r="1"/></svg><span>立即采购</span></button>
+<div id="daily">
+<button type="button" id="schedule" role="switch" aria-checked="false" aria-describedby="hint" disabled>定时扫描</button>
+<label for="scanTime">每天<input id="scanTime" type="time" value="20:00" step="60" required aria-label="每日扫描时间" aria-describedby="hint" disabled></label>
+</div>
+</div>
+<p id="rule">按品名前缀逐行分类，客用餐选优质，员工餐选普通。按月销量取前五款，整包数量优先在 ±20% 内取最近值，前五款都超范围时取最接近的数量，等距选多的，再按订货单位比价。</p>
+<p id="hint" role="status">每日扫描时间按北京时间计算。</p>
+</div>
+<section id="manualCarts" aria-live="polite" hidden></section>
+<section><div class="row"><h2>执行进度</h2><small id="time"></small></div>
+<p id="message" role="status">正在连接工作台…</p>
+<div id="bill" hidden>
+<h2 id="billTitle"></h2>
+<div id="lines"></div>
+<p id="total"></p>
+<div class="controls"><button id="confirm" type="button">确认付款</button><button id="cancel" type="button">取消本单付款</button></div>
+</div>
+<div class="bar" id="steps"></div>
+<ul id="history"></ul></section>
+<section>
+<div class="row"><h2>采购记录</h2><small id="summary">正在读取…</small></div>
+<div id="orders"></div>
+<div id="past" hidden><div class="row"><h2>往期记录</h2><div class="row" id="pager"><button id="prev">上一页</button><button id="next">下一页</button></div></div>
+<div id="archive"></div></div>
+</section>
+<section id="bindings" hidden>
+<details><summary>门店与送货地址 <small id="storeCount"></small></summary>
+<p><small>优先按订货机构和仓库匹配，未配置时再查收货机构。以下为本机保存的配置及地址快照，实际配送以快驴为准。</small></p>
+<div id="stores"></div></details>
+</section>
+<section id="ai" hidden>
+<div class="row"><h2>DeepSeek 智能复核</h2><span id="aiState" class="tag"></span></div>
+<small>用于提取搜索词和复核购物车商品。密钥仅保存在当前服务内存中，重启后重新读取本机环境变量。</small>
+<div class="controls"><input id="key" type="password" autocomplete="off" spellcheck="false" aria-label="DeepSeek API Key" maxlength="200" placeholder="输入 DeepSeek API Key">
+<button id="saveKey">保存</button><button id="testKey">测试连接</button><button id="clearKey">清除</button></div>
+<small id="aiMsg" role="status"></small>
+</section>
+<footer id="foot"></footer>
+</main>
+<script>
+const init=/*DATA*/null, $=id=>document.getElementById(id);
+const interactive=init.mode==='interactive',demo=init.mode==='rehearsal';
+const cart=init.mode==='cart'||interactive;
+$('mode').textContent=cart?'真机 · 仅加购':demo?'离线演练':'正式 · 余额支付';
+$('mode').classList.toggle('live',!cart&&!demo);
+$('intro').textContent=cart?'查询并导出今天的未处理订单，按门店比价后加入购物车。':demo?'使用模拟订单、虚拟手机和模拟余额，演练至发货完成。':'快驴余额支付，核验实付后自动回填并发货。含运费单笔上限 '+init.limit+' 元。'+(init.order?'仅处理 '+init.order+'。':'');
+$('foot').textContent=cart?'真机测试仅加购，不提交订单、不付款、不发货。':demo?'所有交易均为模拟，不连接手机或真实供货商平台。':'正式模式会产生真实交易。请保持手机解锁，快驴购物车在前台。';
+const labels=['查询','导出','比价','加购','支付','发货'];
+const steps=labels.map((name,i)=>{
+ const el=document.createElement('div');el.className='step';
+ el.append(document.createElement('i'),document.createTextNode(name));
+ $('steps').append(el);return el;
+});
+let pending=null, lastCarts='';
+function renderCarts(carts){
+ const section=$('manualCarts'), key=JSON.stringify(carts);
+ if(key===lastCarts)return;
+ lastCarts=key;
+ section.hidden=!carts.length;
+ section.replaceChildren(...carts.map(c=>{
+  const panel=tag('article',''), row=tag('div','','row');
+  panel.append(tag('h2',c.legacy?'旧版订单 · 请核对付款状态':'加购完成，可以人工付款'),
+    tag('p',c.order+' · '+c.store),tag('small',c.created+' · '+(c.legacy?'上次发货记录':'购物车快照')));
+  for(const pack of c.packs){
+   panel.append(tag('p',pack.name+' · '+pack.spec+' × '+pack.count+' · 每包 ¥'+pack.price+' · 小计 ¥'+pack.amount));
+  }
+  const btn=tag('button',c.legacy?'旧单已处理':'我已付款');
+  btn.type='button';
+  btn.onclick=async()=>{
+   const question=c.legacy?'已核实这张旧单无需再保留购物车？':'已在快驴完成付款并返回购物车？';
+   if(!confirm(c.order+' · '+c.store+'\n'+question+'确认后同店下一单可清空购物车。此操作不会扣款。'))return;
+   btn.disabled=true;
+   const result=await api('manual-paid',{order:c.order,ticket:c.ticket});
+   if(!result)btn.disabled=false;
+   await records();
+  };
+  row.append(tag('b','商品合计 ¥'+c.total+'（不含运费）'),btn);
+  panel.append(row,tag('small',c.legacy?'旧版未记录人工付款结果，请先查快驴订单，避免重复付款。':
+   '请核对门店和商品，在快驴付款后返回购物车，再点「我已付款」。确认后同店下一单可清空购物车。'));
+  return panel;
+ }));
+}
+let saving=false, scheduled=false, savedTime='20:00', serial=0, shown=0;
+function render(s){
+ $('start').disabled=s.running;
+ if(interactive){
+  $('ai').hidden=false;
+  if(typeof s.configured==='boolean')$('aiState').textContent=s.configured?'已配置':'未配置 · 本地规则';
+  $('saveKey').disabled=$('clearKey').disabled=s.running||s.scheduled;
+  if(s.manualCarts)renderCarts(s.manualCarts);
+  steps[4].lastChild.textContent='存快照';
+  $('mode').textContent='人工付款 · 加购后直接发货';
+  $('intro').textContent='加购核对后，按购物车快照自动回填并确认发货。看到绿色提示后即可在快驴付款。';
+  $('foot').textContent='快照按购物车包价回填，不含结算优惠及运费。人工确认只记录付款状态，不发起扣款。';
+  if(!$('cartNotice')){
+   const notice=document.createElement('p');notice.id='cartNotice';notice.style.color='#ffdbab';
+   notice.textContent='新单开始前会清空该店购物车。同店有待付款订单时，确认已付款后才会继续。';
+   $('rule').after(notice);
+  }
+ }
+ pending=s.approval;
+ $('bill').hidden=!pending;
+ if(pending){
+  $('billTitle').textContent=(demo?'模拟 · ':'')+pending.order+' · '+pending.store;
+  $('lines').replaceChildren(...pending.items.map(text=>{const p=document.createElement('p');p.textContent=text;return p}));
+  $('total').textContent='运费 '+pending.freight+' 元，含运费应付 '+pending.total+' 元。核验实付后自动回填并发货。';
+  $('confirm').textContent=(demo?'模拟':'')+'确认付款 ¥'+pending.total;
+  $('confirm').disabled=$('cancel').disabled=false;
+ }
+ $('time').textContent=s.updated?s.trigger+' · '+s.updated+' 北京时间':'等待执行';
+ $('message').textContent=s.message;
+ $('message').className=s.result==='review'?'warn':'';
+ steps.forEach((el,i)=>{
+  const done=i+1<s.stage||i+1===s.stage&&['cart','done','empty'].includes(s.result);
+  el.className='step'+(i<s.stage?' on':'')+(done&&i+1<s.stage?' past':'');
+  el.firstChild.textContent=cart&&!interactive&&i===4?'–':done?'✓':cart&&!interactive&&i>=4?'–':i+1;
+ });
+ if(!saving){
+  scheduled=s.scheduled;savedTime=s.scan_time;
+  $('schedule').disabled=$('scanTime').disabled=false;
+  $('schedule').setAttribute('aria-checked',String(scheduled));
+  if(document.activeElement!==$('scanTime'))$('scanTime').value=savedTime;
+  $('hint').className='';
+  $('hint').textContent=scheduled?'每天 '+savedTime+' 扫描一次，下次执行时间为 '+s.next+'（北京时间）。':'定时扫描已关闭。开启后每天 '+savedTime+'（北京时间）扫描一次。';
+ }
+ $('history').replaceChildren(...s.events.map(([time,text])=>{
+  const li=document.createElement('li'),at=document.createElement('small');at.textContent=time;
+  li.append(at,document.createTextNode(text));return li;
+ }));
+}
+async function api(action,data={}){
+ const n=++serial;
+ try{
+  const r=await fetch('/'+action,{method:'POST',headers:{'X-Desk':init.token,'Content-Type':'application/json'},body:JSON.stringify(data)});
+  if(r.status===403)throw Error('工作台已重启，请刷新网页');
+  const s=await r.json();if(!r.ok)throw Error(s.error);
+  if(n>shown){shown=n;render(s)}
+  return s;
+ }catch(e){$('message').textContent=e.message||'连接中断，请刷新网页';$('message').className='warn';return null}
+}
+async function changeKey(op){
+ const key=op==='clear'?'':$('key').value.trim();
+ $('aiMsg').textContent='正在处理…';
+ $('testKey').disabled=true;
+ const state=await api('deepseek',{op,key});
+ $('testKey').disabled=false;
+ if(!state){$('aiMsg').textContent=$('message').textContent;return}
+ if(op!=='test')$('key').value='';
+ $('aiMsg').textContent=op==='clear'?'本次服务已清除密钥，使用本地规则。':op==='save'?'已保存，下一轮生效。':key?'连接成功。点击保存后生效。':'当前配置连接成功。';
+}
+$('saveKey').onclick=()=>changeKey('save');
+$('testKey').onclick=()=>changeKey('test');
+$('clearKey').onclick=()=>changeKey('clear');
+ function decide(accept){
+ if(!pending)return;
+ $('confirm').disabled=$('cancel').disabled=true;
+ api('decide',{ticket:pending.ticket,accept});
+}
+$('confirm').onclick=()=>decide(true);
+$('cancel').onclick=()=>decide(false);
+$('start').onclick=()=>{$('start').disabled=true;api('start')};
+async function saveSchedule(enabled){
+ const time=$('scanTime');
+ if(saving)return;
+ if(!time.validity.valid||!time.value){
+  time.value=savedTime;
+  if(enabled){$('message').textContent='时间无效，已保留原定时设置。';return}
+ }
+ if(enabled===scheduled&&time.value===savedTime)return;
+ saving=true;
+ $('schedule').disabled=time.disabled=true;
+ const state=await api('schedule',{enabled,scan_time:time.value});
+ saving=false;
+ $('schedule').disabled=time.disabled=false;
+ if(state)render(state);
+ else time.value=savedTime;
+}
+$('schedule').onclick=()=>saveSchedule(!scheduled);
+$('scanTime').onkeydown=e=>{if(e.key==='Enter')e.target.blur()};
+$('scanTime').onblur=e=>{if(e.relatedTarget!==$('schedule'))saveSchedule(scheduled)};
+const stateLabels={awaiting_payment:'等上一单付款',waiting:'排队中',running:'执行中',cart:'已加购',done:demo?'演练完成':'已发货',review:'需核对',skipped:'已跳过',test_shipped:'已发货 · 未扣款',cart_shipped:'已发货 · 未扣款'};
+let offset=0, cache='', queryId=0;
+function tag(name,text,cls=''){
+ const el=document.createElement(name);el.className=cls;el.textContent=text;return el;
+}
+function card(r){
+ const el=document.createElement('details'), head=document.createElement('summary');
+ el.id='purchase-'+r.id;el.open=$(el.id)?.open||false;
+ if(['review','test_shipped'].includes(r.state))el.className='warn';
+ const top=tag('div','','row');
+ let state=stateLabels[r.state];
+ if('manualConfirmed' in r){
+  const confirmed=r.legacyCart?'旧单已处理':'人工确认已付';
+  state='已发货 · '+(r.manualConfirmed?confirmed:'待人工确认');
+ }
+ top.append(tag('b',r.order_id+' · '+r.store),tag('span',state+(['running','review'].includes(r.state)?' · '+labels[r.stage-1]:''),'tag'));
+ const progress=document.createElement('progress');
+ progress.max=6;progress.value=r.stage;
+ progress.setAttribute('aria-label',r.order_id+' 进度');
+ head.append(top,tag('small',r.mode+' · '+r.updated),progress,tag('p',r.items.join('、')),tag('p',r.message));
+ const events=tag('ul','');
+ for(const [at,msg] of r.events){
+  const li=tag('li','');li.append(tag('small',at.slice(11)),tag('span',msg));events.append(li);
+ }
+ el.append(head,events);
+ const wrap=tag('div','','purchase-entry');
+ wrap.append(el);
+ if(init.recordDelete&&!['waiting','running','awaiting_payment'].includes(r.state)){
+  const remove=tag('button','删除','remove-record');
+  remove.type='button';remove.setAttribute('aria-label','删除记录 '+r.order_id+' '+r.updated);
+  remove.onclick=async()=>{
+   if(!confirm('删除 '+r.order_id+'（'+r.updated+'）这条本地采购记录及明细？不会撤销加购、付款或发货，也不会解除防重复保护。'))return;
+   remove.disabled=true;
+   try{
+    const res=await fetch('/delete-record',{method:'POST',headers:{'Content-Type':'application/json','X-Desk':init.token},body:JSON.stringify({id:r.id,batch:r.batch})});
+    if(!res.ok)throw Error((await res.json()).error||'删除失败，请刷新页面');
+    ++queryId;cache='';await records();
+   }catch(e){alert(e.message||'删除失败，请重试');remove.disabled=false}
+  };
+  wrap.append(remove);
+ }
+ return wrap;
+}
+async function records(){
+ const id=++queryId;
+ try{
+  const response=await fetch('/records',{method:'POST',headers:{'Content-Type':'application/json','X-Desk':init.token},body:JSON.stringify({offset})});
+  if(!response.ok)throw Error();
+  const data=await response.json();if(id!==queryId)return;
+  if(offset&&!data.records.length){offset=Math.max(0,offset-20);return records()}
+  const next=JSON.stringify([data,offset]);if(cache===next)return;
+  $('summary').textContent=data.current.length?'最近批次 · '+data.current.length+' 单':'暂无记录';
+  $('orders').replaceChildren(...data.current.map(card));
+  $('past').hidden=!data.records.length&&!offset;
+  $('archive').replaceChildren(...data.records.map(card));
+  $('prev').disabled=!offset;$('next').disabled=!data.more;
+  cache=next;
+ }catch{cache='';$('summary').textContent='记录读取失败，正在重试'}
+}
+$('prev').onclick=()=>{offset=Math.max(0,offset-20);records()};
+$('next').onclick=()=>{offset+=20;records()};
+async function showStores(){
+ const response=await fetch('/stores',{method:'POST',headers:{'X-Desk':init.token,'Content-Type':'application/json'},body:'{}'});
+ if(!response.ok)return;
+ const {stores}=await response.json();
+ $('storeCount').textContent='已配置 '+stores.filter(row=>row.sources.length).length+' / '+stores.length+' 家';
+ for(const row of stores){
+  const entry=document.createElement('div');
+  entry.className='order';
+  for(const [tag,value] of [['strong',row.sources.join('、')||'待核对收货机构'],['p',row.app],['small',row.address]]){
+   const el=document.createElement(tag);el.textContent=value;entry.append(el);
+  }
+  $('stores').append(entry);
+ }
+ $('bindings').hidden=!stores.length;
+}
+if(interactive&&init.quantityRule===2)showStores().catch(()=>{ $('bindings').hidden=true });
+async function poll(){await Promise.all([api('status'),records()]);setTimeout(poll,1200)}
+if(!init.dailySchedule){
+ $('old').hidden=false;
+ $('newVersion').href=demo?'http://127.0.0.1:8768/':'http://127.0.0.1:8774/';
+ $('newVersion').textContent=demo?'新版隔离演练':'新版采购工作台';
+ document.querySelector('.hero').hidden=true;
+ $('message').closest('section').hidden=true;
+ $('orders').closest('section').hidden=true;
+}else poll();
+</script></html>

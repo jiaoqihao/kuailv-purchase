@@ -1,0 +1,67 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>本地供货商演练</title>
+<style>table {border-collapse:collapse} td,th {padding:5px} input{width:92px}</style>
+<span>单据列表</span>
+<div id="orders">
+<input class="el-input__inner" placeholder="请选择" value="未处理">
+<input class="el-input__inner" placeholder="请选择" value="订货日期">
+<input placeholder="开始日期" value="DATE_TOKEN"><input placeholder="结束日期" value="DATE_TOKEN">
+<input placeholder="请输入订货企业"><input placeholder="请输入订货机构">
+<input placeholder="请输入收货机构"><input placeholder="请输入订单编号">
+<button onclick="list.hidden=false">查询</button>
+<button onclick="promptFor('是否确定导出所选单据？',save)">导出</button>
+<button disabled>订货数据导出</button>
+<div class="el-table" id="list" hidden>
+<table class="el-table__header-wrapper"><tr>
+<th><label class="el-checkbox"><input type="checkbox" onchange="mark.checked=this.checked"></label></th>
+<th>订单单号</th><th>订货日期</th><th>含税金额</th><th>订单状态</th></tr></table>
+<div class="el-table__body-wrapper"><table><tbody><tr class="el-table__row" ondblclick="details()">
+<td><input id="mark" type="checkbox"></td><td>SIM001</td><td>DATE_TOKEN 10:15:00</td><td>0</td><td>未处理</td>
+</tr></tbody></table></div></div>
+<div class="el-pagination"><span class="el-pagination__total">共 1 条</span>
+<span class="el-pager"><span class="active">1</span></span></div>
+</div>
+<div id="detail" hidden><span>SIM001</span>
+<button id="agree" onclick="promptFor('是否同意此单据？',accept)">同意</button>
+<button id="ship" hidden onclick="promptFor('是否确定发货？',finish)">发货</button>
+<button id="sent" hidden>取消发货</button>
+<div class="el-table"><table class="el-table__header-wrapper"><tr>
+<th>编辑状态</th><th>品项编号</th><th>品项名称</th><th>品项单位</th><th>订货数量</th><th>发货数量</th><th>含税单价</th><th>价税合计</th>
+</tr></table><div class="el-table__body-wrapper"><table><tbody id="lines"></tbody></table></div></div></div>
+<div class="el-message-box" hidden id="modal"><span id="question"></span><button id="confirmButton">确定</button></div>
+<script>
+function promptFor(q,fn){
+  question.textContent=q;modal.hidden=false;
+  confirmButton.onclick=()=>{modal.hidden=true;fn()};
+}
+function save(){
+  if(!mark.checked)return;
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([Uint8Array.from(atob('BOOK_TOKEN'),c=>c.charCodeAt(0))]));
+  a.download='餐企订单-DATE_TOKEN.xlsx';a.click();
+}
+function details(){
+  location.hash='/main/restaurantOrdersDetails?id=sim';
+  orders.hidden=true;detail.hidden=false;
+  for(const values of [['002','番茄',5],['001','小白菜',5]]){
+    const row=lines.insertRow();row.className='el-table__row';
+    for(const v of ['编辑',values[0],values[1],'斤',values[2],values[2],0,0])row.insertCell().textContent=v;
+    row.cells[0].onclick=()=>{
+      if(ship.hidden)return;
+      for(const col of [5,6,7]){
+        const input=document.createElement('input');input.type='number';input.value=row.cells[col].innerText;
+        row.cells[col].replaceChildren(input);
+        input.onchange=()=>{row.cells[7].firstChild.value=(+row.cells[5].firstChild.value*+row.cells[6].firstChild.value).toFixed(2)};
+      }
+    };
+  }
+}
+function accept(){agree.hidden=true;ship.hidden=false}
+function finish(){
+  for(const row of lines.rows){
+    if(+row.cells[5].firstChild.value!==(row.cells[1].innerText==='001'?6:5) ||
+       +row.cells[7].firstChild.value!==(row.cells[1].innerText==='001'?9.96:12.5))return;
+  }
+  for(const input of [...lines.querySelectorAll('input')])input.replaceWith(input.value);
+  ship.hidden=true;sent.hidden=false;
+}
+</script></html>

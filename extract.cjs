@@ -62,7 +62,8 @@ async function grid(page){
   const tr=table.locator('.el-table__body-wrapper tbody tr.el-table__row');
   const rows=await tr.evaluateAll(els=>els.map(row=>({
     values:Array.from(row.cells,c=>c.innerText.trim()),
-    selected:!!row.querySelector('input[type=checkbox]:checked,.el-checkbox.is-checked')
+    selected:!!(row.querySelector('.el-table-column--selection')||row.cells[0])?.querySelector(
+      'input[type=checkbox]:checked,.el-checkbox.is-checked,.el-checkbox__input.is-checked,[role=checkbox][aria-checked=true]')
   })));
   const pager=page.locator('.el-pagination:visible');
   const totalText=await pager.locator('.el-pagination__total').innerText();
@@ -90,25 +91,60 @@ async function waitGrid(page,day,number){
   }
   throw issue||new Notice('查询结果尚未稳定，请稍后重试');
 }
-async function exportOne(page,view,day,number,directory){
-  const {ids,tr,table}=view;
-  if(!view.rows.every(r=>r.selected)){
-    check(!view.rows.some(r=>r.selected),'发现残留的勾选记录，请重新查询');
-    const box=table.locator('.el-table__header-wrapper th .el-checkbox:visible');
-    if(await box.count()===1)await box.click();
-    else for(let i=0;i<ids.length;i++)await tr.nth(i).locator('.el-checkbox').click();
-  }
+async function checkedGrid(page,view,day,number){
+  pageIsOrders(page);
   await filters(page,day);
-  const again=await grid(page);
-  const now=parseGrid(again,day,number);
-  check(now.total===view.total&&JSON.stringify(now.ids)===JSON.stringify(ids)&&again.rows.every(x=>x.selected),
-    '勾选后列表有变化或未全选，已停止');
+  const current=await grid(page);
+  const now=parseGrid(current,day,number);
+  check(now.total===view.total && JSON.stringify(now.ids)===JSON.stringify(view.ids),
+    '第'+number+'页的订单数量、顺序或单号已改变，未导出，请重新查询');
+  return current;
+}
+async function selectRows(page,view,day,number,selected){
+  let data=await checkedGrid(page,view,day,number);
+  const done=()=>data.rows.every(row=>row.selected===selected);
+  if(!done() && data.rows.every(row=>row.selected!==selected)){
+    const head=data.table.locator('.el-table__header-wrapper th .el-checkbox:visible');
+    if(await head.count()===1)await head.click();
+  }
+  // Element 表头全选有防抖。等待列表稳定后，仅补点仍缺失的行。
+  for(let i=0;i<10&&!done();i++){
+    await pause(120);
+    data=await checkedGrid(page,view,day,number);
+  }
+  if(!done()){
+    for(let i=0;i<data.rows.length;i++){
+      if(data.rows[i].selected===selected)continue;
+      const row=data.tr.nth(i), column=row.locator('td.el-table-column--selection');
+      const cell=await column.count()?column:row.locator('td:first-child');
+      const label=cell.locator('label.el-checkbox:visible,[role=checkbox]:visible').first();
+      const target=await label.count()?label:cell.locator('input[type=checkbox]:visible');
+      check(await target.count()===1 && await target.isEnabled(),
+        '第'+number+'页第'+(i+1)+'行无法勾选，请检查是否禁用');
+      await target.click();
+      for(let k=0;k<10;k++){
+        await pause(100);
+        data=await checkedGrid(page,view,day,number);
+        if(data.rows[i].selected===selected)break;
+      }
+      check(data.rows[i].selected===selected,'第'+number+'页第'+(i+1)+'行勾选状态未更新，已停止');
+    }
+  }
+  await pause(180);
+  data=await checkedGrid(page,view,day,number);
+  check(done(),'第'+number+'页勾选状态未稳定，已停止');
+}
+async function exportOne(page,view,day,number,directory){
+  const {ids}=view;
+  await selectRows(page,view,day,number,true);
   pageIsOrders(page);
   await page.getByText('导出',{exact:true}).click();
   const modal=page.locator('.el-message-box:visible,.el-dialog:visible').filter({hasText:/是否确定导出所选单据[?？]?/});
   await modal.waitFor({state:'visible'});
   const ok=modal.getByRole('button',{name:'确定',exact:true});
   pageIsOrders(page);
+  const confirmed=await checkedGrid(page,view,day,number);
+  check(confirmed.rows.every(row=>row.selected),'确认导出前勾选发生变化，已停止');
   const [download]=await Promise.all([page.waitForEvent('download',{timeout:45000}),ok.click()]);
   check(/\.xlsx$/i.test(download.suggestedFilename()),'导出结果并非 Excel 清单');
   const file='batch-'+number+'.xlsx';
@@ -138,11 +174,7 @@ async function download(page,day,directory,setStage=()=>{}){
     if(seen.size===expected)break;
     const next=view.pager.locator('button.btn-next');
     check(await next.isEnabled(),'下一页不可用，未保存不完整清单');
-    if((await grid(page)).rows.every(r=>r.selected)){
-      const box=view.table.locator('.el-table__header-wrapper th .el-checkbox:visible');
-      if(await box.count()===1)await box.click();
-      else for(let i=0;i<view.ids.length;i++)await view.tr.nth(i).locator('.el-checkbox').click();
-    }
+    await selectRows(page,view,day,number,false);
     await next.click();
   }
   check(seen.size===expected,'订单导出未完成');

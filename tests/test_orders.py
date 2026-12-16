@@ -122,7 +122,7 @@ class OrderImportTests(unittest.TestCase):
         result = load_orders(_fixture([header, row]))
         self.assertEqual(result, [
             OrderLine(2, "总仓", LINE[1], "件", Decimal("1.2500"), "甲店",
-                      "000120", "000072", "500克/件", "2026-12-15")
+                      "000120", "000072", "500克/件", "2026-12-15", "订货部门")
         ])
         self.assertNotIn("隐藏", repr(result))
 

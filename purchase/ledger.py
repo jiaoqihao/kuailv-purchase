@@ -29,6 +29,7 @@ def request_hash(store: dict, line: dict) -> str:
             line["unit"],
             line.get("spec", ""),
             line.get("order_date", ""),
+            line.get("category", ""),
         ]
     )
 
@@ -70,6 +71,23 @@ class Ledger:
             )
         """
         )
+
+        db.execute("""CREATE TABLE IF NOT EXISTS cart_evidence (
+            source TEXT NOT NULL, sku TEXT NOT NULL, supplier TEXT NOT NULL, price TEXT NOT NULL,
+            PRIMARY KEY(source, sku))""")
+
+    def evidence(self, keys):
+        # 仅使用同单已点击或正在核验的 SKU，不凭价格猜商户。
+        result = {}
+        for key in keys:
+            state = self.get(key)
+            if state:
+                for sku, supplier, price in self.db.execute(
+                    "SELECT sku,supplier,price FROM cart_evidence WHERE source=?", (key,)
+                ):
+                    if sku == state.pending or state.confirmed.get(sku, 0):
+                        result[sku] = (supplier, price)
+        return result
 
     def get(self, key: str) -> Progress | None:
         row = self.db.execute(
@@ -157,3 +175,6 @@ class Ledger:
                 ).rowcount
             if changed != 1:
                 raise Review("同一订单已开始处理，请先核对购物车")
+            product = next(p.product for p in bundle.packs if p.product.sku == sku)
+            self.db.execute("INSERT OR REPLACE INTO cart_evidence VALUES(?,?,?,?)",
+                            (key, sku, product.supplier, str(product.price)))

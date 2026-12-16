@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal
 import re
 from typing import Callable
 
 from .android import Node
+from .cards import brand_label
 from .device import Frame, Review
 from .packing import clean, sku_for
 
@@ -18,6 +20,7 @@ class CartRow:
     supplier: str
     spec: str
     count: int
+    price: Decimal | None = None
 
     @property
     def sku(self):
@@ -46,7 +49,7 @@ _END = {
     "你可能还喜欢",
 }
 _SPEC = re.compile(
-    r"(?:规格\s*:\s*)?(\d{1,7}(?:\.\d{1,4})?\s*(?:市斤|斤|千克|公斤|克|kg|g|件|箱|瓶|袋|个|包|盒|桶|罐|份|枚|只))",
+    r"(?:规格\s*:\s*)?(\d{1,7}(?:\.\d{1,4})?\s*(?:市斤|斤|千克|公斤|克|kg|g|件|箱|瓶|袋|个|包|盒|桶|罐|份|枚|只)(?:/\d+枚)?)",
     re.I,
 )
 _AMOUNT = re.compile(r"(?:数量\s*:?\s*|[×xX]\s*)(\d{1,5})(?:份|件)?")
@@ -112,9 +115,7 @@ def _join_pages(previous: tuple[Node, ...], current: tuple[Node, ...]) -> tuple[
                 and re.search("[一-龥]", labels[k - 1])
                 and not _SPEC.fullmatch(labels[k - 1])
                 and labels[k - 1] not in _EXCLUDE
-                and any(
-                    _quantity(labels, j, current[j].kind) is not None for j in range(k + 1, length)
-                )
+                and any(_quantity(labels, j, current[j].kind) is not None for j in range(k + 1, length))
             ):
                 matches.append(length)
                 break
@@ -123,18 +124,22 @@ def _join_pages(previous: tuple[Node, ...], current: tuple[Node, ...]) -> tuple[
     return previous + current[matches[0] :]
 
 
-def read_full_cart(frame: Frame, store: str, suppliers, scroll: Callable[[bool], Frame]) -> CartView:
+def read_full_cart(frame: Frame, store: str, suppliers, scroll: Callable[[bool], Frame],
+                   *, evidence=None, clearing=False) -> CartView:
     """完整读取后返回顶部。已给出可信总数的单屏购物车无需翻动。"""
     if not store or not is_cart(frame):
         raise Review("请先核实当前门店和购物车页面")
     labels = {n.text for n in frame.nodes}
     if labels & _EMPTY:
-        return cart_view(frame, store, suppliers)
+        return cart_view(frame, store, suppliers, evidence=evidence, clearing=clearing)
     if any(_TOTAL.fullmatch(clean(s)) for s in labels):
         try:
-            return cart_view(frame, store, suppliers)
+            return cart_view(frame, store, suppliers, evidence=evidence, clearing=clearing)
         except Review:
             pass
+    if labels & _END and any(re.fullmatch(r"(今天|明天|后天)(上午|下午|晚上)?达", n.text)
+                             and n.center[1] < .16*frame.height for n in frame.nodes):
+        return _read_items(_body(frame), store, suppliers, complete=True, evidence=evidence, clearing=clearing)
     # 若打开时已在列表中间，仅看到底部推荐区不能证明上面没有同款。
     for _ in range(50):
         first = scroll(False)
@@ -159,7 +164,7 @@ def read_full_cart(frame: Frame, store: str, suppliers, scroll: Callable[[bool],
                 break
         else:
             raise Review("翻页后购物车内容发生变化，请重新核对")
-    view = _read_items(items, store, suppliers, complete=True)
+    view = _read_items(items, store, suppliers, complete=True, evidence=evidence, clearing=clearing)
     totals = {int(m[1]) for n in first.nodes if (m := _TOTAL.fullmatch(clean(n.text)))}
     if totals and totals != {sum(view.quantities.values())}:
         raise Review("购物车件数合计不一致")
@@ -195,19 +200,21 @@ def _parse_item(labels: list[str], supplier: str, count: int) -> CartRow:
     ]
     if len(names) != 1:
         raise Review("购物车中的品名无法唯一识别")
-    return CartRow(names[0], supplier, spec, count)
+    tail = "".join(labels[index + 1 :])
+    price = re.search(r"(?:包价|[¥￥])(\d{1,7}(?:\.\d{1,2})?)/(?:袋|箱|盒|包|份|件|桶|筐|瓶|组)$", tail)
+    return CartRow(names[0], supplier, spec, count, Decimal(price[1]) if price else None)
 
 
-def cart_view(frame: Frame, verified_store: str, known_suppliers=()) -> CartView:
+def cart_view(frame: Frame, verified_store: str, known_suppliers=(), *, evidence=None, clearing=False) -> CartView:
     """只将明确空车或完整逐项读回的页面作为加购基线。"""
     if not verified_store or not is_cart(frame):
         raise Review("请打开目标门店的购物车并回到列表顶部")
     nodes = frame.nodes
     end = next((i for i, node in enumerate(nodes) if node.text in _END), len(nodes))
-    return _read_items(nodes[:end], verified_store, known_suppliers, complete=end < len(nodes))
+    return _read_items(nodes[:end], verified_store, known_suppliers, complete=end < len(nodes), evidence=evidence, clearing=clearing)
 
 
-def _read_items(nodes, verified_store, known_suppliers, *, complete: bool) -> CartView:
+def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evidence=None, clearing=False) -> CartView:
     labels = [clean(n.text) for n in nodes]
     amounts = [
         (i, value) for i, n in enumerate(nodes) if (value := _quantity(labels, i, n.kind)) is not None
@@ -226,6 +233,55 @@ def _read_items(nodes, verified_store, known_suppliers, *, complete: bool) -> Ca
     start = 0
     counts = dict(amounts)
     for i, text in enumerate(labels):
+        if i < start:
+            continue
+        if i in counts:
+            # 商户标识只在品名内的品牌商品，严格核对整包价和步进器结构。
+            if (
+                not supplier
+                and nodes[i].kind == "EditText"
+                and i >= start + 8
+                and labels[i - 1] == "/袋"
+                and labels[i - 3] == "¥"
+                and labels[i - 6] == "|"
+                and _SPEC.fullmatch(labels[i - 7])
+                and (brand_label(labels[i - 8]) or evidence or clearing)
+                and labels[i+1:i+2] != ["自营"]
+                and not any(_SPEC.fullmatch(t) for t in labels[start : i - 8])
+            ):
+                name, spec = labels[i-8], labels[i-7]
+                vendor = brand_label(name)
+                if not vendor:
+                    if not re.fullmatch(r".+ (普通|优质|尖货)", name) or not re.fullmatch(r"\d+(?:\.\d{1,2})?", labels[i-2]):
+                        raise Review("购物车品名或整包价不完整")
+                    candidates = [seller for sku, (seller, price) in (evidence or {}).items()
+                                  if sku_for(name, seller, spec) == sku and Decimal(price) == Decimal(labels[i-2])]
+                    if len(candidates) != 1 and not clearing:
+                        raise Review("购物车未展示商户，品名、规格、包价与本单点击记录无法唯一对应")
+                    vendor = candidates[0] if len(candidates) == 1 else "仅清空核对"
+                rows.append(_parse_item(labels[i - 8 : i], vendor, counts[i]))
+                start = i + 1
+                continue
+            # 实机自营卡片将供应商放在数量框之后，可隔一条降价提示。
+            tail = i + 1
+            if tail < len(labels) and labels[tail].startswith("比上次购买降价"):
+                tail += 1
+            if tail < len(labels) and labels[tail] == "自营":
+                specs = [k for k in range(start, i) if _SPEC.fullmatch(labels[k])]
+                if len(specs) != 1 or specs[0] <= start or nodes[i].kind != "EditText":
+                    raise Review("自营商品缺少可核对的品名、规格或数量")
+                k = specs[0]
+                if not (
+                    nodes[k - 1].center[1]
+                    < nodes[k].center[1]
+                    < nodes[i].center[1]
+                    < nodes[tail].center[1]
+                ):
+                    raise Review("自营商品的名称与数量位置不一致")
+                rows.append(_parse_item(labels[k - 1 : i], "自营", counts[i]))
+                start = tail + 1
+                supplier = ""
+                continue
         header = _SHOP.fullmatch(text)
         if header or text in suppliers or text == "进店" and i > 0:
             if any(_SPEC.fullmatch(s) for s in labels[start:i]):

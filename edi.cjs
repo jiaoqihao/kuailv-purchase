@@ -4,7 +4,8 @@ const path = require('node:path');
 const os = require('node:os');
 const base = 'https://fxghsedi.fxscm.net/cldEdi/pc/';
 const ordersUrl = base + '#/main/restaurantOrders';
-const loginUrl = base + '#/main/home';
+// 未登录时访问首页会被网站重定向到 HTTP，直接进入 HTTPS 登录页。
+const loginUrl = base + '#/login';
 class Notice extends Error {}
 function check(ok, message) { if (!ok) throw new Notice(message); }
 function chromium() {
@@ -17,17 +18,43 @@ function chromium() {
 function assertSite(url) {
   const target = new URL(url);
   check(target.origin === new URL(base).origin && target.pathname.startsWith('/cldEdi/pc/'),
-        '域名或路径不符，未提交任何登录信息');
+        '页面已离开供货商平台的 HTTPS 地址，助手已停止。请勿在跳转后的页面输入密码');
 }
-async function openSession(headless, fn) {
-  const browser = await chromium().launch({channel:'chrome', headless, timeout:25000});
+async function chromeRunning(){
+  if(process.platform!=='win32')return false;
+  const {execFile}=require('node:child_process');
+  try{
+    const program=path.join(process.env.SystemRoot,'System32','tasklist.exe');
+    const {stdout}=await require('node:util').promisify(execFile)(program,
+      ['/FI','IMAGENAME eq chrome.exe','/FO','CSV','/NH'],{windowsHide:true,timeout:6000});
+    return /"chrome\.exe"/i.test(stdout);
+  }catch{return true}
+}
+async function launchSession(headless,options={}) {
+  // 已有的外部 Chrome 不能被 Playwright 私有管道接管，改用隔离的后台 Edge。
+  const desktop=process.env.KUAILV_DESKTOP==='1';
+  const running=await chromeRunning();
+  const background=!!options.autoLogin || (running && !desktop);
+  const config={headless:headless||background, timeout:25000};
+  const channel=running?'msedge':'chrome';
+  let browser;
+  try {
+    browser=await chromium().launch({...config, channel});
+  } catch(error) {
+    if(!desktop || running)throw error;
+    browser=await chromium().launch({...config, channel:'msedge'});
+  }
   try {
     const context = await browser.newContext({acceptDownloads:true, locale:'zh-CN', timezoneId:'Asia/Shanghai',
       viewport: {width:1600, height:950}});
-    const page = await context.newPage();
+    const page = context.pages()[0] || await context.newPage();
     page.setDefaultTimeout(9000);
-    await fn(page);
-  } finally {await browser.close();}
+    return {browser,page,background:background||!!options.autoLogin};
+  } catch (e) {await browser.close();throw e;}
+}
+async function openSession(headless, fn) {
+  const {browser,page}=await launchSession(headless);
+  try {await fn(page);} finally {await browser.close();}
 }
 async function gotoSite(page, url) {
   assertSite(url);
@@ -53,5 +80,5 @@ function status(e) {
   return '导出中断，请检查 Chrome、网络与网站页面是否可用';
 }
 if (require.main === module && process.argv[2]==='--probe') probe().catch(e=>{console.error(status(e));process.exitCode=1});
-module.exports={openSession, gotoSite, loginUrl, ordersUrl, assertSite, Notice, check, status};
+module.exports={openSession, launchSession, gotoSite, loginUrl, ordersUrl, assertSite, Notice, check, status};
 if (require.main===module && process.argv[2]!=='--probe') require('./portal.cjs').main();
