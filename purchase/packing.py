@@ -11,7 +11,7 @@ from math import ceil, gcd, lcm
 import re
 import unicodedata
 
-from .cards import CardLocation
+from .cards import CardLocation, PACK_UNIT, pack_measurement
 from .matching import Offer, pack_size
 from .plan import CATEGORIES, fingerprint, number
 
@@ -50,8 +50,22 @@ class Product:
         offer = Offer(self.sku, self.name, self.unit, self.size, self.price)
         return pack_size(offer, unit)
 
+    def size_for(self, line) -> Fraction | None:
+        unit = line["unit"]
+        size = self.size_in(unit)
+        if size is not None or not line.get("best_effort"):
+            return size
+        if {self.unit, unit} <= {"包", "袋"}:
+            return self.size_in(self.unit)
+        contents, separator, package = clean(line.get("spec", "")).casefold().partition("/")
+        if separator and package == unit and contents == clean(self.spec).casefold():
+            return Fraction(1)
+        if unit in {"包", "袋"} and self.unit in {"斤", "市斤", "kg", "千克", "公斤", "g", "克", "公克", "个", "只", "枚"}:
+            return Fraction(1)
+        return None
+
     @classmethod
-    def from_card(cls, location: CardLocation) -> Product | None:
+    def from_card(cls, location: CardLocation, *, compare_only: bool = False, allow_multi=False) -> Product | None:
         card = location.card
         # 同一箱鲜鸡蛋的重量与枚数是并列标注，只按明确的整箱重量匹配。
         egg = re.fullmatch(r"([1-9]\d{0,3})斤/[1-9]\d{0,4}枚", card.spec)
@@ -76,12 +90,15 @@ class Product:
                 card.sales,
                 card.quality,
             )
+        size, unit, reason = card.size, card.unit, card.reason
+        if allow_multi and reason == "多重包装规格需复核":
+            size, unit, reason = pack_measurement(card.spec, allow_multi=True)
         if (
-            not location.supplier
-            or card.reason
-            or not card.size
+            (not location.supplier and not compare_only)
+            or reason
+            or not size
             or not card.price
-            or not card.unit
+            or not unit
             or "…" in location.supplier
             or "..." in location.supplier
         ):
@@ -90,8 +107,8 @@ class Product:
             location.name,
             location.supplier,
             card.spec,
-            card.size,
-            card.unit,
+            size,
+            unit,
             card.price,
             card.bought,
             card.grade,
@@ -132,6 +149,9 @@ class Bundle:
 
     def supplied(self, unit: str) -> Fraction:
         return sum((p.product.size_in(unit) * p.count for p in self.packs), Fraction())
+
+    def supplied_for(self, line) -> Fraction:
+        return sum((pack.product.size_for(line) * pack.count for pack in self.packs), Fraction())
 
     def info(self) -> dict:
         item = self.packs[0].product
@@ -199,72 +219,138 @@ def _best(quantity: Fraction, products: list[tuple[Product, Fraction]], round_up
     return Bundle(tuple(Pack(products[i][0], counts[i]) for i in sorted(counts)))
 
 
+def matches_quality(line: dict, quality: str) -> bool:
+    expected = CATEGORIES.get(line.get("category"))
+    return bool(expected and (line.get("best_effort") or quality == expected or (not quality and line.get("allow_ungraded") is True)))
+
+
 def matches(line: dict, name: str, quality: str) -> bool:
-    if not quality or CATEGORIES.get(line.get("category")) != quality:
+    if not matches_quality(line, quality):
         return False
     query = clean(line.get("original_query", line["query"]))
     title = re.sub(r"\s+(普通|优质|尖货)$", "", clean(name))
+    if title in [part.strip() for part in query.split("/")]:
+        return True
+    if line.get("best_effort") and query == "大米":
+        description = re.sub(r"^\[[^\]]+\]", "", title)
+        return (not any(word in description for word in ("糯米", "米饭", "米粉", "米饼", "米糕", "代餐", "碎米"))
+                and bool(re.match(r"[^ ]*?(?:大米|长粒香米|东北珍珠米)[^ ]*?\d+(?:\.\d+)?\s*(?:kg|斤|公斤|千克)", description, re.I)))
+    if line.get("best_effort") and query in {"肉包", "小馒头", "馒头"}:
+        plain = re.sub(r"^\[[^\]]+\]", "", title)
+        aliases = {"肉包": r"(?:手工|老面|手工老面)?(?:鲜肉包子?|猪肉包子?|酱肉大?包|肉包子?|小笼包\d+g鲜肉包子)",
+                   "小馒头": r"(?:原味|奶香|小麦|速冻|迷你|手工)?小馒头",
+                   "馒头": r"(?:新鲜|手工|原味|老面|鲜|奶香|速冻|迷你)*[小圆]?馒头(?:\(圆馒头\))?"}
+        if re.fullmatch(aliases[query] + r"\s*(?:/?\d+(?:\.\d+)?\s*(?:g|kg|克|斤|个)(?:/袋)?)?", plain, re.I):
+            return True
     category = {
         "苹果": r"(?:(?:山西|陕西|洛川|烟台|山东)?(?:冰糖心|红富士)?苹果|红富士(?:\d+-\d+果|\(小\))?)",
         "鸡蛋": r"鲜?鸡蛋(?: [红粉]壳黄心 中码 箱装)?",
         "黄瓜": r"黄瓜(?:\(自加工\)|\(青瓜\))?",
+        "小葱": r"(?:白头)?(?:小葱|香葱|小香葱)(?:水洗)?(?:\(自加工\))?",
+        "长豆角": r"(?:长豆角|豇豆|长豇豆)(?:\(自加工\))?",
+        "螺丝椒": r"(?:螺丝椒(?:\(龙椒\))?|龙椒)",
+        "冬瓜": r"(?:(?:地|白皮|吊|小|毛)?冬瓜)(?:(?:切块)|\((?:不切块整个|切块|自加工)\))?",
+        "玉米": (
+            r"(?:新鲜)?(?:甜糯|甜|白糯|花糯|糯|黄|白|紫糯|花)?玉米(?:/台玉米)?"
+            r"(?:带[壳皮]|去[壳皮]|\(带壳(?:玉米)?\))?(?:\(自加工\))?"
+            r"(?:(?:部分缺粒(?:瘪粒)?介意勿拍)|\(偶有不饱满\))?"
+        ),
         "包菜": r"(?:\[[^\]]{1,12}\])?(?:京包菜(?:\(甘蓝圆白菜\)|紧实)?|圆白菜(?:绿甘蓝)?|圆包菜|平包菜|甘蓝圆白菜|甘蓝\(京包菜\)圆包菜|莲花白)",
         "牛心菜": r"(?:\[[^\]]{1,12}\])?(?:兰州包菜(?:\(牛心菜\))?|牛心菜(?:\(牛心白\)|\(流星包\))?|牛心白|尖包牛心菜|牛心包菜)",
         "大土豆": r"(?:\((?:大菜园|正佑)\))?(?:黄心)?土豆大号?(?:\([四五六七八\d]+两起\)|\d+两起)?",
     }.get(query)
-    return title == query or bool(category and re.fullmatch(category, title))
+    return bool(category and re.fullmatch(category, title))
 
 
-def choices(line: dict, candidates: list[Product], *, round_up=False) -> list[Bundle]:
+def matches_pack(line, product: Product) -> bool:
+    def canonical(spec):
+        value = clean(spec).casefold().replace(" ", "")
+        return re.sub(rf"[x×*][1-9]\d{{0,4}}(?=(?:{PACK_UNIT})$)", "/", value)
+
+    specified = line.get("spec")
+    if not specified or canonical(specified) == canonical(product.spec):
+        return True
+    if not line.get("best_effort"):
+        return False
+    contents, separator, package = canonical(specified).partition("/")
+    if not separator or package != line["unit"]:
+        return False
+    measurement = pack_measurement(contents)
+    if measurement is None or measurement[2]:
+        return False
+    size, unit, _ = measurement
+    return product.size_in(unit) == size
+
+
+def preferred_products(line, candidates):
+    compatible = [p for p in candidates if p.size.is_finite() and p.size > 0 and p.size_for(line)]
+    if not line.get("best_effort"):
+        return [p for p in compatible if matches_pack(line, p)]
+    buyable = [p for p in compatible if p.supplier.strip()] or compatible
+    eligible = [p for p in buyable if matches_pack(line, p)] or buyable
+    grade = CATEGORIES.get(line.get("category"))
+    preferred = [p for p in eligible if p.quality == grade]
+    return preferred or eligible
+
+
+def choices(line: dict, candidates: list[Product], *, round_up=False, same_product=matches) -> list[Bundle]:
     """返回各同款的最低价整包组合和可选的历史购买组合。"""
     quantity = Fraction(Decimal(line["qty"]))
     if quantity <= 0:
         raise ValueError("订货数量必须为正数")
     if round_up:
-        candidates = [
-            p
-            for p in candidates
-            if matches(line, p.name, p.quality)
-            and p.sales > 0
-            and (not line.get("spec") or clean(p.spec) == clean(line["spec"]))
-        ]
+        candidates = preferred_products(line, [
+            p for p in candidates if same_product(line, p.name, p.quality) and (p.sales > 0 or line.get("best_effort"))
+        ])
         ranked = list(dict.fromkeys((p.family, p.sales) for p in candidates))
         top = sorted(ranked, key=lambda key: -key[1])[:5]
-    duplicates = Counter(p.sku for p in candidates)
+    def sku_key(product):
+        # 销量排序可用卡片的销量区分同名同规格，手动搜索仍按购物车标识防重。
+        return product.sku, product.sales if round_up else None
+
+    duplicates = Counter(sku_key(p) for p in candidates)
     groups = defaultdict(list)
     for p in candidates:
         if (
             not p.name.strip()
-            or not p.supplier.strip()
+            or (not p.supplier.strip() and not round_up)
             or not p.spec.strip()
-            or duplicates[p.sku] != 1
+            or duplicates[sku_key(p)] != 1
             or not p.price.is_finite()
             or p.price <= 0
             or not p.size.is_finite()
             or p.size <= 0
         ):
             continue
-        size = p.size_in(line["unit"])
+        size = p.size_for(line)
         if size and (round_up or size <= quantity):
             groups[(p.family, p.sales) if round_up else p.family].append((p, size))
     if round_up:
         # 同一张卡的多个包装只计一个销量名次，先取五款，不能用第六款补位。
-        if any(
+        if not line.get("best_effort") and any(
             key not in groups
-            and any((p.family, p.sales) == key and duplicates[p.sku] > 1 for p in candidates)
+            and any((p.family, p.sales) == key and duplicates[sku_key(p)] > 1 for p in candidates)
             for key in top
         ):
-            raise ValueError("前五商品存在同名同商户同规格，无法区分，请核对")
-        bundles = [b for key in top if (b := _best(quantity, groups[key], True))]
+            raise ValueError("前五商品存在同名、同商户、同规格且同销量的卡片，请核对")
+        if line.get("best_effort"):
+            bundles = []
+            for key in top:
+                by_spec = [_best(quantity, [variant], True) for variant in groups[key]]
+                if by_spec:
+                    bundles.append(min(by_spec, key=lambda b: (abs(b.supplied_for(line) - quantity),
+                                                              -b.supplied_for(line), b.total)))
+        else:
+            bundles = [b for key in top if (b := _best(quantity, groups[key], True))]
         if not bundles:
             return []
-        quantities = {b.supplied(line["unit"]) for b in bundles}
+        quantities = {b.supplied_for(line) for b in bundles}
         preferred = {a for a in quantities if abs(a - quantity) * 5 <= quantity}
         if not preferred:
             preferred = {min(quantities, key=lambda a: (abs(a - quantity), -a))}
         return sorted(
-            (b for b in bundles if b.supplied(line["unit"]) in preferred),
-            key=lambda b: Fraction(b.total) / b.supplied(line["unit"]),
+            (b for b in bundles if b.supplied_for(line) in preferred),
+            key=lambda b: Fraction(b.total) / b.supplied_for(line),
         )
     options = {}
     for group in groups.values():
@@ -287,13 +373,17 @@ def automatic_choice(line: dict, options: list[Bundle]) -> tuple[str | None, str
         return None, "未找到可核验的同品种、同等级整包商品，请核对品名、规格及单位"
     chosen = options[0]
     p = chosen.packs[0].product
+    if not p.supplier.strip():
+        return None, f"销量前五中最低价商品「{p.name}」未展示商户，请人工核对"
     demand = Fraction(Decimal(line["qty"]))
-    actual = chosen.supplied(line["unit"])
+    actual = chosen.supplied_for(line)
     note = ""
     if abs(actual - demand) * 5 > demand:
         qty = number(Decimal(actual.numerator) / Decimal(actual.denominator))
         note = f" · 销量前五无 ±20% 内方案，改选最近整包 {qty}{line['unit']}"
-    return chosen.signature, f"{line['category']} · {p.quality} · 月售 {p.sales} · 前五中按订货单位比价" + note
+    if line.get("best_effort") and any(not matches_pack(line, pack.product) for pack in chosen.packs):
+        note += f" · 规格按可购整包 {p.spec}"
+    return chosen.signature, f"{line['category']} · {p.quality or '未标等级'} · 月售 {p.sales} · 前五中按订货单位比价" + note
 
 
 def suggestion(line: dict, options: list[Bundle]) -> tuple[str | None, str]:

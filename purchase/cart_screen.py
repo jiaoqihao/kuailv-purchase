@@ -9,7 +9,7 @@ import re
 from typing import Callable
 
 from .android import Node
-from .cards import brand_label
+from .cards import PACK_UNIT, brand_label
 from .device import Frame, Review
 from .packing import clean, sku_for
 
@@ -49,7 +49,8 @@ _END = {
     "你可能还喜欢",
 }
 _SPEC = re.compile(
-    r"(?:规格\s*:\s*)?(\d{1,7}(?:\.\d{1,4})?\s*(?:市斤|斤|千克|公斤|克|kg|g|件|箱|瓶|袋|个|包|盒|桶|罐|份|枚|只)(?:/\d+枚)?)",
+    r"(?:规格\s*:\s*)?(\d{1,7}(?:\.\d{1,4})?\s*(?:市斤|斤|千克|公斤|克|kg|g|件|箱|瓶|袋|个|包|盒|桶|罐|份|枚|只)"
+    rf"(?:/\d+枚|\s*(?:/\s*|[x×*]\s*[1-9]\d{{0,4}}\s*)(?:{PACK_UNIT}))?)",
     re.I,
 )
 _AMOUNT = re.compile(r"(?:数量\s*:?\s*|[×xX]\s*)(\d{1,5})(?:份|件)?")
@@ -119,9 +120,30 @@ def _join_pages(previous: tuple[Node, ...], current: tuple[Node, ...]) -> tuple[
             ):
                 matches.append(length)
                 break
-    if len(matches) != 1 or matches[0] == len(current):
-        raise Review("购物车相邻两屏缺少唯一的重叠商品，请核对后重试")
-    return previous + current[matches[0] :]
+    if len(matches) == 1 and matches[0] < len(current):
+        return previous + current[matches[0] :]
+
+    # 固定促销栏及边缘裁切可能在翻页时改变。用连续的完整商品行核对交接位置。
+    def items(nodes, labels):
+        specs = [i for i, label in enumerate(labels) if i > 0 and _SPEC.fullmatch(label)]
+        rows = []
+        for index, end in zip(specs, specs[1:] + [len(nodes)]):
+            if labels[index - 1] in _EXCLUDE or not re.search("[一-龥]", labels[index - 1]):
+                continue
+            quantities = [(i, count) for i in range(index + 1, end)
+                          if (count := _quantity(labels, i, nodes[i].kind)) is not None]
+            if len(quantities) == 1:
+                i, count = quantities[0]
+                rows.append(((labels[index - 1], labels[index], count, tuple(labels[index + 1:i])), index - 1))
+        return rows
+
+    first, second = items(previous, old), items(current, new)
+    old_keys, new_keys = [key for key, _ in first], [key for key, _ in second]
+    overlap = [size for size in range(2, min(len(first), len(second)) + 1)
+               if old_keys[-size:] == new_keys[:size]]
+    if len(overlap) == 1 and len(set(new_keys[:overlap[0]])) == overlap[0]:
+        return previous[:first[-1][1]] + current[second[overlap[0] - 1][1]:]
+    raise Review("购物车相邻两屏缺少唯一的重叠商品，请核对后重试")
 
 
 def read_full_cart(frame: Frame, store: str, suppliers, scroll: Callable[[bool], Frame],
@@ -164,7 +186,8 @@ def read_full_cart(frame: Frame, store: str, suppliers, scroll: Callable[[bool],
                 break
         else:
             raise Review("翻页后购物车内容发生变化，请重新核对")
-    view = _read_items(items, store, suppliers, complete=True, evidence=evidence, clearing=clearing)
+    view = _read_items(items, store, suppliers, complete=True, evidence=evidence, clearing=clearing,
+                       stitched=bool(turns))
     totals = {int(m[1]) for n in first.nodes if (m := _TOTAL.fullmatch(clean(n.text)))}
     if totals and totals != {sum(view.quantities.values())}:
         raise Review("购物车件数合计不一致")
@@ -200,9 +223,14 @@ def _parse_item(labels: list[str], supplier: str, count: int) -> CartRow:
     ]
     if len(names) != 1:
         raise Review("购物车中的品名无法唯一识别")
-    tail = "".join(labels[index + 1 :])
-    price = re.search(r"(?:包价|[¥￥])(\d{1,7}(?:\.\d{1,2})?)/(?:袋|箱|盒|包|份|件|桶|筐|瓶|组)$", tail)
-    return CartRow(names[0], supplier, spec, count, Decimal(price[1]) if price else None)
+    return CartRow(names[0], supplier, spec, count, _pack_price(labels[index + 1 :]))
+
+
+def _pack_price(labels):
+    prices = {Decimal(match[1]) for match in re.finditer(
+        r"(?:包价|[¥￥])(\d{1,7}(?:\.\d{1,2})?)/(?:袋|箱|盒|包|份|件|桶|筐|瓶|组)", "".join(labels)
+    )}
+    return prices.pop() if len(prices) == 1 else None
 
 
 def cart_view(frame: Frame, verified_store: str, known_suppliers=(), *, evidence=None, clearing=False) -> CartView:
@@ -214,7 +242,8 @@ def cart_view(frame: Frame, verified_store: str, known_suppliers=(), *, evidence
     return _read_items(nodes[:end], verified_store, known_suppliers, complete=end < len(nodes), evidence=evidence, clearing=clearing)
 
 
-def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evidence=None, clearing=False) -> CartView:
+def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evidence=None, clearing=False,
+                stitched=False) -> CartView:
     labels = [clean(n.text) for n in nodes]
     amounts = [
         (i, value) for i, n in enumerate(nodes) if (value := _quantity(labels, i, n.kind)) is not None
@@ -236,6 +265,21 @@ def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evide
         if i < start:
             continue
         if i in counts:
+            tail = i + 1
+            if tail < len(labels) and labels[tail].startswith("比上次购买降价"):
+                tail += 1
+            if not supplier and evidence and nodes[i].kind == "EditText" and labels[tail:tail+1] != ["自营"]:
+                positions = [k for k in range(start + 1, i) if _SPEC.fullmatch(labels[k])]
+                if len(positions) == 1:
+                    k = positions[0]
+                    name, spec = labels[k - 1], _SPEC.fullmatch(labels[k])[1]
+                    price = _pack_price(labels[k + 1:i])
+                    vendors = [seller for sku, (seller, shown) in evidence.items()
+                               if sku_for(name, seller, spec) == sku and price == Decimal(shown)]
+                    if len(vendors) == 1:
+                        rows.append(_parse_item(labels[k - 1:i], vendors[0], counts[i]))
+                        start = i + 1
+                        continue
             # 商户标识只在品名内的品牌商品，严格核对整包价和步进器结构。
             if (
                 not supplier
@@ -252,7 +296,7 @@ def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evide
                 name, spec = labels[i-8], labels[i-7]
                 vendor = brand_label(name)
                 if not vendor:
-                    if not re.fullmatch(r".+ (普通|优质|尖货)", name) or not re.fullmatch(r"\d+(?:\.\d{1,2})?", labels[i-2]):
+                    if not re.search(r"[一-龥]", name) or not re.fullmatch(r"\d+(?:\.\d{1,2})?", labels[i-2]):
                         raise Review("购物车品名或整包价不完整")
                     candidates = [seller for sku, (seller, price) in (evidence or {}).items()
                                   if sku_for(name, seller, spec) == sku and Decimal(price) == Decimal(labels[i-2])]
@@ -263,15 +307,12 @@ def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evide
                 start = i + 1
                 continue
             # 实机自营卡片将供应商放在数量框之后，可隔一条降价提示。
-            tail = i + 1
-            if tail < len(labels) and labels[tail].startswith("比上次购买降价"):
-                tail += 1
             if tail < len(labels) and labels[tail] == "自营":
                 specs = [k for k in range(start, i) if _SPEC.fullmatch(labels[k])]
                 if len(specs) != 1 or specs[0] <= start or nodes[i].kind != "EditText":
                     raise Review("自营商品缺少可核对的品名、规格或数量")
                 k = specs[0]
-                if not (
+                if not stitched and not (
                     nodes[k - 1].center[1]
                     < nodes[k].center[1]
                     < nodes[i].center[1]
@@ -295,6 +336,14 @@ def _read_items(nodes, verified_store, known_suppliers, *, complete: bool, evide
         raise Review("购物车底部存在未读完的商品")
     if totals and totals != {sum(r.count for r in rows)}:
         raise Review("购物车显示的总件数与逐行读取不一致")
-    if any(count != 1 for count in Counter(r.sku for r in rows).values()):
+    normalized = []
+    for row in rows:
+        if evidence and row.supplier == "自营" and row.name.startswith("[云羚]") and row.price is not None:
+            catalog_name = row.name.replace("[云羚]", "[快驴·云羚]", 1)
+            known = evidence.get(sku_for(catalog_name, row.supplier, row.spec))
+            if known and known[0] == row.supplier and Decimal(known[1]) == row.price:
+                row = CartRow(catalog_name, row.supplier, row.spec, row.count, row.price)
+        normalized.append(row)
+    if any(count != 1 for count in Counter(r.sku for r in normalized).values()):
         raise Review("购物车含相同店铺、品名与规格的多行记录")
-    return CartView(verified_store, tuple(rows))
+    return CartView(verified_store, tuple(normalized))

@@ -41,7 +41,9 @@ class CardLocation:
 
 _NUMBER = r"[0-9]{1,7}(?:\.[0-9]{1,4})?"
 _UNIT = r"市斤|斤|千克|公斤|公克|克|kg|g|件|箱|瓶|袋|个|包|盒|桶|罐|份|枚|只"
+PACK_UNIT = r"袋|包|盒|箱|桶|瓶|罐|件|份"
 _SIZE = re.compile(rf"({_NUMBER})\s*({_UNIT})", re.I)
+_PACK = re.compile(rf"({_NUMBER})\s*({_UNIT})\s*(?:/\s*|[x×*]\s*([1-9]\d{{0,4}})\s*)({PACK_UNIT})", re.I)
 _MULTI = re.compile(rf"{_NUMBER}\s*(?:{_UNIT})(?:\s*[x×*/]\s*{_NUMBER}\s*(?:{_UNIT}))+", re.I)
 _SALES = re.compile(r"月售\s*\d+(?:\.\d+)?[万千]?\+?")
 _BADGE = re.compile(
@@ -50,21 +52,26 @@ _BADGE = re.compile(
     r"带刺|不带刺|袋装|散装|中码|国产|特级|一级|二级|大|中|小|超低客诉·口碑好货|"
     r"破损率[<≤]\d+%|[\d.]+个≤每斤[＜<][\d.]+个|单果约\d+g起?|回购第\d+·.+|长短均匀|微弯|"
     r"销量第\d+.*|(?:超)?\d+[+%]?门店常回购|普通|优质|精品|大小不均|非水洗|"
-    r"瑕疵率\s*[<≤]?\s*\d+%|长\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?cm(?:以上|以下)?", re.I
+    r"瑕疵率\s*[<≤]?\s*\d+%|长?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?cm(?:以上|以下)?|"
+    r"不区分|基地直采|白头|粗细不均|中&细|回购率超\d+%同类品|无杂色|弯曲|长短不均|辣|"
+    r"单包约\d+个|单个约\d+(?:-\d+)?g|(?:非)?真空|原味|圆形|熟面|"
+    r"软|适中|有嚼劲|仅剩[1-9]\d{0,4}(?:袋|包|件|箱|组)|"
+    r"[\"“]工厂直营[，,]老面更筋道[\"”]", re.I
 )
-_RANGE = re.compile(rf"[¥￥]({_NUMBER}(?:[-~至]{_NUMBER})?/({_UNIT}))", re.I)
+_RANGE = re.compile(rf"[¥￥]({_NUMBER}(?:[-~至]{_NUMBER})?(?:/({_UNIT}))?)", re.I)
 _MINE = {"买过", "我买过", "最近买过", "昨天买过", "今天买过", "前天买过", "本店买过"}
 _OUT = {"缺货", "已售罄", "无货", "暂时售罄", "售罄", "已下架", "补货中"}
 _BUTTONS = {"加入购物车", "加入采购车", "加购", "增加", "减少", "+", "＋", "−", "－", "-"}
 _PRICE = re.compile(rf"[¥￥]\s*({_NUMBER})(?:\s*/\s*({_UNIT}))?", re.I)
 _RATE = re.compile(rf"/\s*({_UNIT})", re.I)
 _TOTAL = re.compile(rf"共\s*[¥￥]\s*({_NUMBER})")
-_OFFER_NOTE = re.compile(r"满\d+赠[^¥]{1,25}|同品.+低价|特价(?:限\d+.)?|尝鲜价|仅剩\d+.|秒杀限\d+.|"
+_OFFER_NOTE = re.compile(r"不满意免费退|满\d+赠[^¥]{1,25}|同品.+低价|特价(?:限\d+.)?|尝鲜价|仅剩\d+.|秒杀限\d+.|"
                          r"¥[\d.]+/\w+|\d+件满(?:折|减)后¥[\d.]+|满[\d.]+(?:减[\d.]+|件[\d.]+折)")
 _PRIVATE = re.compile(
     r"地址|收货|收件|电话|手机|联系人|配送至|定位|门牌|街道|单元|号楼|"
     r"[路街巷弄]\s*\d|\d+\s*[号室栋幢]|(?:\d[\s*-]*){7}|\d{3}\*{3,}"
 )
+_GRADES = {"普通", "优质", "尖货", "食堂菜", "精品", "精选"}
 
 
 def _is_title(text: str) -> bool:
@@ -76,7 +83,7 @@ def _is_title(text: str) -> bool:
         and not _PRIVATE.search(text)
         and text not in _OUT | _BUTTONS
         and not any(mark in text for mark in ("¥", "￥", "月售", "回购", "买过"))
-        and not _SIZE.fullmatch(text) and not _MULTI.fullmatch(text)
+        and not _SIZE.fullmatch(text) and not _PACK.fullmatch(text) and not _MULTI.fullmatch(text)
     )
 
 
@@ -112,9 +119,12 @@ def _active_range(labels: list[str]) -> tuple[int, int]:
     if "综合排序" not in labels:
         return 0, len(labels)
     start = labels.index("综合排序") + 1
-    if "筛选" not in labels[start:]:
+    if "筛选" in labels[start:start + 8]:
+        start = labels.index("筛选", start) + 1
+    elif "销量" in labels[start:start + 4] and "价格" in labels[start:start + 6]:
+        start = labels.index("价格", start) + 1
+    else:
         return 0, 0
-    start = labels.index("筛选", start) + 1
     for end in range(start, len(labels)):
         if labels[end] in {"帮我挑", "首页", "常买清单", "综合排序", "全部", "商品分类", "筛选"}:
             return start, end
@@ -124,7 +134,8 @@ def _active_range(labels: list[str]) -> tuple[int, int]:
 def _supplier(labels: list[str], start: int) -> tuple[str, int]:
     # The supplier is immediately before 进店 and must belong to this card.
     for i in range(start, min(start + 10, len(labels))):
-        if _SALES.fullmatch(labels[i]) or "\ue000" <= labels[i][0] <= "\uf8ff":
+        if (_SALES.fullmatch(labels[i]) or "\ue000" <= labels[i][0] <= "\uf8ff"
+                or re.fullmatch(r"全部\d+个供应商报价", labels[i])):
             break
         if labels[i] == "进店":
             if i > start and _is_title(labels[i - 1]):
@@ -145,6 +156,19 @@ def monthly_sales(text: str) -> int:
     return int(Decimal(value.rstrip("万千"))*factor)
 
 
+def pack_measurement(spec: str, *, allow_multi=False) -> tuple[Decimal | None, str, str] | None:
+    if parsed := _SIZE.fullmatch(spec):
+        size = Decimal(parsed[1])
+        return size, parsed[2].lower(), "" if size > 0 else "包装数量需复核"
+    if parsed := _PACK.fullmatch(spec):
+        if not allow_multi and parsed[3] not in (None, "1") and parsed[2] not in {"个", "只", "枚"}:
+            return None, "", "多重包装规格需复核"
+        return Decimal(parsed[3] or 1), parsed[4], "" if Decimal(parsed[1]) > 0 else "包装数量需复核"
+    if _MULTI.fullmatch(spec):
+        return None, "", "多重包装规格需复核"
+    return None
+
+
 def locate_cards(texts: tuple[str, ...]) -> list[CardLocation]:
     """Resolve the supplier, title and each price row within the active results."""
     entries = [(i, text.strip()) for i, text in enumerate(texts) if text.strip()]
@@ -158,16 +182,26 @@ def locate_cards(texts: tuple[str, ...]) -> list[CardLocation]:
         left, right = i - 1, i + 1
         while left >= 0 and (labels[left] in _MINE | _OUT or _BADGE.fullmatch(labels[left])):
             left -= 1
+        # 商品标题有独立的等级后缀时，用可见等级徽标确认标题归属。
+        # 这样在标题与月售之间出现新属性时，属性不会被当成品名。
+        if left >= 0 and labels[left].split()[-1] not in _GRADES:
+            for j in range(left - 1, max(left - 7, -1), -1):
+                if labels[j] in {"进店", "收起", "选规格"} or _SALES.fullmatch(labels[j]):
+                    break
+                parts = labels[j].rsplit(maxsplit=1)
+                if len(parts) == 2 and parts[1] in _GRADES and parts[1] in labels[j + 1 : i]:
+                    left = j
+                    break
         if left < 0 or not _is_title(labels[left]):
             continue
         while right < len(labels) and (labels[right] in _MINE | _OUT or _BADGE.fullmatch(labels[right])
+                or labels[right] in {"切块", "不切块", "无白霜", "整颗贴标", "地冬瓜"}
                 or (len(labels[right])>=2 and labels[right] in labels[left] and not _SIZE.fullmatch(labels[right]))
                 or (labels[right].endswith("苹果") and "红富士" in labels[left])):
             right += 1
         if right >= len(labels):
             continue
-        tags = {"普通","优质","尖货","食堂菜","精品","精选"}
-        marked = tags.intersection(labels[left:right]) | tags.intersection(labels[left].split()[-1:])
+        marked = _GRADES.intersection(labels[left:right]) | _GRADES.intersection(labels[left].split()[-1:])
         quality = next(iter(marked)) if len(marked)==1 else ""
         sales = monthly_sales(text)
         # Separate display nodes can hold the currency, range and price unit.
@@ -183,25 +217,21 @@ def locate_cards(texts: tuple[str, ...]) -> list[CardLocation]:
                 title = f"{name}（{supplier}）" if supplier else name
                 bought = any(label in _MINE for label in labels[max(0,left-1):right])
                 reason = "商品缺货" if _OUT.intersection(labels[left:last]) else "请点选规格，确认包装数量和整包总价"
-                card = Card(title, interval[1], None, None, interval[2].lower(), bought, reason, sales=sales, quality=quality)
+                card = Card(title, interval[1], None, None, (interval[2] or "").lower(), bought, reason, sales=sales, quality=quality)
                 cards.append(CardLocation(card, name, supplier, entries[left][0],
                                           entries[end][0], entries[min(last, len(entries)-1)][0]))
                 continue
         # Expanded cards share a supplier after all the consecutive pack prices.
         # Consume each price once and only continue at an adjacent specification.
         variants = []
-        self_sold = []
+        self_sold = {}
         bought = any(label in _MINE for label in labels[max(0,left-1):right])
         while right < len(labels):
             spec = labels[right]
-            parsed = _SIZE.fullmatch(spec)
-            if parsed:
-                size, unit = Decimal(parsed[1]), parsed[2].lower()
-                reason = "" if size > 0 else "包装数量需复核"
-            elif _MULTI.fullmatch(spec):
-                size, unit, reason = None, "", "多重包装规格需复核"
-            else:
+            measurement = pack_measurement(spec)
+            if measurement is None:
                 break
+            size, unit, reason = measurement
             pos = right + 1
             while pos < len(labels) and labels[pos] in _MINE:
                 pos += 1
@@ -212,33 +242,40 @@ def locate_cards(texts: tuple[str, ...]) -> list[CardLocation]:
             right = end - len(fields)
             if price is None:
                 break
-            # A stepper replaces the add icon after the first tap.
-            while right < len(labels) and (labels[right] in _BUTTONS or labels[right].isdigit()
-                                            or re.fullmatch(r"(?:数量[：:]?|[×xX])\d+", labels[right])):
-                right += 1
-            while right < len(labels) and _OFFER_NOTE.fullmatch(labels[right]):
-                right += 1
-            if right < len(labels) and labels[right] == "自营" and labels[right+1:right+2] != ["进店"]:
-                self_sold.append(right)
-                right += 1
+            # 加购后份数和参考单价可能交错显示。
+            while right < len(labels):
+                label = labels[right]
+                if (_OFFER_NOTE.fullmatch(label) or label in _BUTTONS or label.isdigit()
+                        or re.fullmatch(r"(?:数量[：:]?|[×xX])\d+", label)):
+                    right += 1
+                elif label == "自营" and labels[right+1:right+2] != ["进店"]:
+                    self_sold[variants[-1][0]] = right
+                    right += 1
+                else:
+                    break
         if variants:
+            if labels[right:right+1] == ["更多规格"]:
+                supplier, last = _supplier(labels, right + 1)
+                card = Card(labels[left], "", None, None, "", bought, "请点选规格，确认完整包装列表",
+                            sales=sales, quality=quality)
+                cards.append(CardLocation(card, labels[left], supplier, entries[left][0],
+                                          entries[right][0], entries[min(last, len(entries)-1)][0]))
+                continue
             supplier, last = _supplier(labels, right)
             # 品牌商户在部分移动端只显示于标题，不把相邻商品的店名当成供应商。
-            if not supplier and labels[right:right+1]==["收起"] :
-                supplier=brand_label(labels[left])
-            if self_sold:
-                supplier = "自营" if len(self_sold) == len(variants) else ""
-                last = self_sold[-1]
+            if not supplier and labels[right:right+1] == ["收起"]:
+                supplier, last = brand_label(labels[left]), right
             name = labels[left]
-            title = f"{name}（{supplier}）" if supplier else name
-            out = _OUT.intersection(labels[left:last])
+            out = _OUT.intersection(labels[left:max(right, last)])
             attrs = labels[left:variants[0][0]]
             grade = 2 if any(t in {"特级","精品","优质","一级"} or t.endswith((" 优质"," 精品"))
                              for t in attrs) else 1 if "超低客诉·口碑好货" in attrs else 0
             for index, spec, price, size, unit, history, reason in variants:
+                vendor, end = ("自营", self_sold[index]) if index in self_sold else (supplier, last)
+                title = f"{name}（{vendor}）" if vendor else name
                 card = Card(title, spec, price, size, unit, history, "商品缺货" if out else reason, grade, sales, quality)
-                cards.append(CardLocation(card, name, supplier, entries[left][0],
-                                          entries[index][0], entries[min(last, len(entries)-1)][0]))
+                cards.append(CardLocation(card, name, vendor, entries[left][0],
+                                          entries[index][0], entries[min(end, len(entries)-1)][0]))
     return cards
 
 

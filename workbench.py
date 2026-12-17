@@ -204,9 +204,12 @@ class Home:
         if not isinstance(data,dict):
             raise ValueError("参数格式有误")
         if action == "manual-paid" and self.carts:
-            self.carts.confirm(data.get("order"), data.get("ticket"))
-            with self.scanner.lock:
-                self.scanner.lock.notify_all()
+            order = data.get("order")
+            if self.carts.confirm(order, data.get("ticket")):
+                self.scanner.queue_writeback(order)
+            else:
+                with self.scanner.lock:
+                    self.scanner.lock.notify_all()
             action = "status"
         if action == "status":
             status = dict(self.scanner.status(),configured=bool(self.api_key))
@@ -311,7 +314,7 @@ def main():
     parser.add_argument("--phone", action="store_true", help="只读检查快驴控件和可识别商品")
     parser.add_argument("--demo", action="store_true", help="仅使用内存中的演练订单和模拟手机")
     parser.add_argument("--rehearsal", action="store_true", help="使用隔离网页、模拟手机和模拟余额演练全流程")
-    parser.add_argument("--interactive",action="store_true",help="仅人工付款，加购核验后按购物车快照回填并发货")
+    parser.add_argument("--interactive",action="store_true",help="人工确认付款后按已核验的购物车快照回填并发货")
     parser.add_argument("--production", action="store_true", help="正式下单、余额支付和发货，必须指定单笔限额")
     parser.add_argument("--order-only",help="只允许指定订单号进入正式流程")
     parser.add_argument("--max-total", type=Decimal, help="正式模式单笔实付上限（元，含运费）")

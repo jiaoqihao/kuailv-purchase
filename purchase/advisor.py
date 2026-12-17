@@ -74,6 +74,22 @@ def suggest(key, name, normalized):
     )
 
 
+def match_names(key, requested, candidates):
+    """只从手机上已读到的品名中识别同品，返回候选编号。"""
+    answer = ask(
+        key,
+        '从商品标题中找与需求明确同品的候选，允许同物异名。保留明确品牌、品种、形态、加工和用途；'
+        '不得把不同品种、相似名称、其他口味、替代品牌或描述不明的商品当成同款。'
+        '需求写了两个品牌或品名并用斜线连接时，明确对应其中一个完整品名才可选。'
+        '只返回输入中符合的整数编号，例如 {"matches":[0,2]}，不确定时不选。',
+        dict(requested=requested, candidates=dict(enumerate(candidates))),
+    )
+    ids = answer.get("matches")
+    if not isinstance(ids, list) or any(type(i) is not int or not 0 <= i < len(candidates) for i in ids):
+        raise Review("DeepSeek 返回了无法核对的商品候选编号")
+    return {candidates[i] for i in ids}
+
+
 def audit(key, lines, items, cart):
     rows = {r.sku: r for r in cart.rows}
     for line in lines:
@@ -96,11 +112,13 @@ def audit(key, lines, items, cart):
             raise Review("无法核对购物车商品")
         result = ask(
             key,
-            '只复核商品品种、形态、品质和数量是否符合需求。大土豆可匹配黄心土豆大，商品品牌可不同。忽略测试备注。整包合计换算到需求单位必须等于选定数量supplied。优先上下20%，当nearest为true时已按销量前五选取范围外最近整包，不因超出20%拒绝。有明确质量字段时以该字段为准。符合输出 {"ok":true}，不符或不确定输出 {"ok":false}。',
+            '复核商品品种、形态和实际采购数量。best_effort为true时，品牌、等级、包装和数量偏差是优先项，允许同类食材的已注明替代；仍须排除品类错误，例如小馒头不能是花卷、肉包不能是素包、米不能是糯米。其他情况按原单品牌、等级和包装核对，allow_ungraded为true时允许等级为空。nearest为true时允许范围外最近整包。实际份数换算应等于supplied。符合输出 {"ok":true}，不符或不确定输出 {"ok":false}。',
             dict(
                 name=line["name"],
                 spec=line.get("spec", ""),
                 quality=CATEGORIES[line["category"]],
+                allow_ungraded=line.get("allow_ungraded") is True,
+                best_effort=line.get("best_effort") is True,
                 demand=line["qty"],
                 supplied=line["supplied"],
                 nearest=bool(line.get("nearest_packs")),

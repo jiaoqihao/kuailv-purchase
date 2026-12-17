@@ -2,12 +2,13 @@ from dataclasses import replace
 from decimal import Decimal as D
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import Mock, patch
 import unittest
 from purchase.plan import search_words, fingerprint
 from purchase.pipeline import Pipeline, today
 from purchase.device import Review
-from purchase.packing import Product, choices
+from purchase.packing import Bundle, Pack, Product, choices
 from purchase.simulation import VirtualDevice
 from purchase.cards import locate_cards
 from purchase.checkout import cart_shipment, Item
@@ -64,13 +65,25 @@ class DirectTests(unittest.TestCase):
             ]
         }
 
+    def process_and_confirm(self):
+        carts = ManualCarts(self.pipe.root)
+
+        def report(stage, message):
+            if "可以人工付款" in message:
+                pending, = carts.pending()
+                carts.confirm(pending["order"], pending["ticket"])
+
+        return self.pipe.process(self.plan, report)
+
     def test_direct_cart_verification_and_no_duplicate(self):
+        self.phone.state = "home"
         with patch("purchase.pipeline.checkout", side_effect=AssertionError("不得结算")):
             for _ in range(2):
-                status = self.pipe.process(self.plan, lambda *_: None)
+                status = self.process_and_confirm()
                 self.assertEqual(status[0], "done", status)
         self.assertEqual(sum(self.phone.counts.values()), 1)
         self.assertEqual(self.phone.counts[self.winner.sku], 1)
+        self.assertEqual(self.phone.trace[0], ("cart",))
         self.pipe.session.ship.assert_called_once()
         doc = self.pipe.session.ship.call_args.args[0]
         self.assertIs(doc["paid"], False)
@@ -88,7 +101,7 @@ class DirectTests(unittest.TestCase):
         self.phone.carts[target][self.winner.sku] = 3
         self.phone.carts[target][self.phone.catalog["大土豆"][1].sku] = 1
         result = self.pipe.process(self.plan, lambda *_: None)
-        self.assertEqual(result[0], "done", result)
+        self.assertEqual(result[0], "awaiting_confirmation", result)
         self.assertEqual(self.phone.carts[other][self.winner.sku], 7)
         self.assertEqual(self.phone.carts[target], {self.winner.sku: 1})
         self.assertEqual(self.phone.trace.count(("clear",)), 1)
@@ -118,8 +131,36 @@ class DirectTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             scan.review({})
 
+    def test_payment_button_queues_only_confirmed_order(self):
+        import workbench
+
+        self.assertEqual(self.pipe.process(self.plan, lambda *_: None)[0], "awaiting_confirmation")
+        self.pipe.session.ship.assert_not_called()
+        with patch.object(workbench, "DATA", self.pipe.root):
+            home = workbench.Home("interactive", None, None)
+        self.addCleanup(home.scanner.close)
+        invoked = Event()
+        runner = Mock()
+
+        def writeback(report, *, confirmed_order):
+            invoked.set()
+            return "done", "已发货"
+
+        runner.run.side_effect = writeback
+        home.scanner.factory = lambda: runner
+        pending, = home.dispatch("status", {})["manualCarts"]
+        data = {"order": pending["order"], "ticket": pending["ticket"]}
+        with self.assertRaises(ValueError):
+            home.dispatch("manual-paid", dict(data, order="OTHER"))
+        runner.run.assert_not_called()
+        home.dispatch("manual-paid", data)
+        self.assertTrue(invoked.wait(5))
+        with self.assertRaises(ValueError):
+            home.dispatch("manual-paid", data)
+        runner.run.assert_called_once_with(home.scanner.report, confirmed_order="EXAMPLE")
+
     def test_delete_only_target_history_and_keep_dispatch_guard(self):
-        self.pipe.process(self.plan, lambda *_: None)
+        self.process_and_confirm()
         history = self.pipe.history
         row = history.records()["current"][0]
         with self.assertRaises(ValueError):
@@ -162,12 +203,34 @@ class DirectTests(unittest.TestCase):
         ]:
             self.assertEqual(search_words(name), "大土豆")
         self.assertEqual(search_words("黄心土豆（去皮）（测试用）"), "黄心土豆（去皮）")
+        self.assertEqual(search_words("客用餐-肉包（早餐用）（包）", "包"), "肉包")
         with patch("purchase.advisor.ask", return_value={"query": "红薯"}):
             self.assertEqual(advisor.suggest("", "大土豆", "大土豆"), "大土豆")
+
+    def test_llm_selects_only_observed_titles_and_respects_quality_and_pack(self):
+        from purchase.mobile import MobileShop
+
+        line = dict(self.line, query="大蒜", spec="5斤")
+        product = replace(self.winner, name="蒜瓣 普通")
+        other = replace(product, name="蒜苗 普通")
+        with patch("purchase.advisor.ask", return_value={"matches": [0]}) as ask:
+            shop = MobileShop(self.phone, self.phone.current, match_names=lambda q, ns: advisor.match_names("key", q, ns))
+            names = [(p.name, p.quality) for p in (product, other)]
+            shop._resolve_names(line, names)
+            shop._resolve_names(line, names)
+        ask.assert_called_once()
+        (offer,) = choices(line, [product, other, replace(product, spec="10斤", size=D(10))],
+                           round_up=True, same_product=shop.same_product)
+        self.assertEqual(offer.packs[0].product, product)
+        self.assertFalse(shop.same_product(line, product.name, "优质"))
+        for ids in ([2], [True], ["0"]):
+            with patch("purchase.advisor.ask", return_value={"matches": ids}), self.assertRaises(Review):
+                advisor.match_names("key", line["query"], [product.name])
 
     def test_mixed_meal_order(self):
         from purchase.plan import category_for, search_words
 
+        self.phone.state = "home"
         base = self.line
         self.store["lines"] = [
             dict(
@@ -207,7 +270,7 @@ class DirectTests(unittest.TestCase):
                 replace(beef, name="甘蓝圆白菜 优质", supplier="戊商户", sales=6000, price=D(1)),
             ],
         }
-        status = self.pipe.process(self.plan, lambda *_: None)
+        status = self.process_and_confirm()
         self.assertEqual(status[0], "done", status)
         doc = self.pipe.session.ship.call_args.args[0]
         self.assertEqual(
@@ -215,13 +278,30 @@ class DirectTests(unittest.TestCase):
             [("员工餐-包菜", "3", "3.12"), ("客用餐-兰州包菜（牛心菜）", "3", "4.92")],
         )
         self.assertEqual(self.phone.counts, {ordinary.sku: 1, beef.sku: 1})
+        self.assertEqual(self.phone.trace.count(("cart",)), 2)
+
+    def test_verified_item_is_added_even_if_another_item_needs_review(self):
+        self.phone.state = "home"
+        self.store["lines"].append(dict(self.line, name="紫甘蓝", query="紫甘蓝", item_code="02", row=3))
+        status = self.pipe.process(self.plan, lambda *_: None)
+        self.assertIn("紫甘蓝", status[1])
+        self.assertEqual(self.phone.counts, {self.winner.sku: 1})
+        self.assertEqual(self.phone.trace.count(("cart",)), 1)
+        self.pipe.session.ship.assert_not_called()
+        self.assertEqual(ManualCarts(self.pipe.root).pending(), [])
+        later = dict(self.line, order_id="LATER")
+        plan = dict(self.plan, stores=[dict(self.store, lines=[later])])
+        status = self.pipe.process(plan, lambda *_: None)
+        self.assertIn("部分加购的订单 EXAMPLE", status[1])
+        self.assertEqual(self.phone.counts, {self.winner.sku: 1})
+        self.assertEqual(self.phone.trace.count(("cart",)), 1)
 
     def test_nearest_outside_window_and_roundtrip(self):
         self.line["qty"] = "3"
         self.phone.catalog["大土豆"] = [self.winner]
         self.pipe.advisor_key = "fake-key"
         with patch("purchase.advisor.ask", side_effect=[{"query":"大土豆"}, {"ok": True}]) as ask:
-            status = self.pipe.process(self.plan, lambda *_: None)
+            status = self.process_and_confirm()
         self.assertEqual(status[0], "done", status)
         data = ask.call_args.args[2]
         self.assertEqual((data["nearest"], data["demand"], data["supplied"]), (True, "3", "5"))
@@ -286,7 +366,7 @@ class DirectTests(unittest.TestCase):
         def wait(released):
             self.assertFalse(released())
             self.assertNotIn(("clear",), self.phone.trace)
-            self.assertEqual(self.pipe.session.ship.call_count, 1)
+            self.pipe.session.ship.assert_not_called()
             first, = carts.pending()
             self.assertEqual(first["order"], "EXAMPLE")
             with self.assertRaises(ValueError):
@@ -299,9 +379,14 @@ class DirectTests(unittest.TestCase):
 
         self.pipe.wait_for_payment = wait
         result = self.pipe.process(self.plan, lambda *_: None)
-        self.assertEqual(result[0], "done", result)
+        self.assertEqual(result[0], "awaiting_confirmation", result)
         self.assertEqual(self.phone.trace.count(("clear",)), 1)
         self.assertEqual(self.phone.counts, {self.winner.sku: 1})
+        self.pipe.session.ship.assert_called_once()
+        second, = carts.pending()
+        self.assertEqual(second["order"], "EXAMPLE2")
+        carts.confirm(second["order"], second["ticket"])
+        self.assertEqual(self.pipe.process(self.plan, lambda *_: None, confirmed_order="EXAMPLE2")[0], "done")
         self.assertEqual(self.pipe.session.ship.call_count, 2)
 
     def test_payment_clears_phone_during_audit_and_writeback_uses_saved_amount(self):
@@ -351,14 +436,21 @@ class DirectTests(unittest.TestCase):
         self.assertIn("快照不一致", restart.process(self.plan, lambda *_: None)[1])
         restart.session.ship.assert_not_called()
         self.line["qty"] = "5"
-        for _ in range(2):
-            self.assertEqual(restart.process(self.plan, lambda *_: None)[0], "done")
+        self.assertEqual(restart.process(self.plan, lambda *_: None)[0], "awaiting_confirmation")
+        restart.session.ship.assert_not_called()
+        carts = ManualCarts(root)
+        pending, = carts.pending()
+        self.assertTrue(carts.confirm(pending["order"], pending["ticket"]))
+        with patch("purchase.pipeline.fetch_today"), patch("purchase.pipeline.prepare", return_value=self.plan):
+            for _ in range(2):
+                self.assertEqual(restart.run(lambda *_: None, confirmed_order="EXAMPLE")[0], "done")
         restart.session.ship.assert_called_once()
         self.assertEqual(restart.session.ship.call_args.args[0]["total"], "5.23")
 
     def test_unknown_dispatch_not_retried_after_manual_payment(self):
         self.pipe.session.ship.side_effect = Review("未知")
-        self.assertEqual(self.pipe.process(self.plan, lambda *_: None)[0], "review")
+        self.assertEqual(self.pipe.process(self.plan, lambda *_: None)[0], "awaiting_confirmation")
+        self.pipe.session.ship.assert_not_called()
         carts = ManualCarts(self.pipe.root)
         pending, = carts.pending()
         carts.confirm(pending["order"], pending["ticket"])
@@ -366,7 +458,10 @@ class DirectTests(unittest.TestCase):
         self.pipe.session.ship.assert_called_once()
 
     def test_deleted_history_empty_cart_and_switch_to_auto_do_not_release_store(self):
-        self.assertEqual(self.pipe.process(self.plan, lambda *_: None)[0], "done")
+        self.assertEqual(self.process_and_confirm()[0], "done")
+        # 旧版已发货的订单可能还没有人工付款确认。
+        with self.pipe.db:
+            self.pipe.db.execute("UPDATE manual_carts SET confirmed=NULL WHERE order_id='EXAMPLE'")
         self.phone.counts.clear()
         first, = self.pipe.history.records()["current"]
         self.pipe.history.delete(first["batch"], first["id"])
@@ -384,10 +479,16 @@ class DirectTests(unittest.TestCase):
                                          lines=[dict(self.line, order_id="WEST", row=4)]))
         result = self.pipe.process(self.plan, lambda *_: None)
         self.assertIn("等待 EXAMPLE", result[1])
-        self.assertEqual([call.args[0]["order"] for call in self.pipe.session.ship.call_args_list],
-                         ["EXAMPLE", "WEST"])
-        self.assertEqual(len(ManualCarts(self.pipe.root).pending()), 2)
+        self.pipe.session.ship.assert_not_called()
+        carts = ManualCarts(self.pipe.root)
+        pending = {item["order"]: item for item in carts.pending()}
+        self.assertEqual(set(pending), {"EXAMPLE", "WEST"})
         self.assertNotIn(("clear",), self.phone.trace)
+        carts.confirm("WEST", pending["WEST"]["ticket"])
+        self.assertEqual(self.pipe.process(self.plan, lambda *_: None, confirmed_order="WEST")[0], "done")
+        self.pipe.session.ship.assert_called_once()
+        self.assertEqual(self.pipe.session.ship.call_args.args[0]["order"], "WEST")
+        self.assertEqual([item["order"] for item in carts.pending()], ["EXAMPLE"])
 
     def test_meal_prefix(self):
         from purchase.plan import category_for
@@ -446,14 +547,28 @@ class DirectTests(unittest.TestCase):
         card = Product.from_card(locate_cards(labels)[0])
         self.assertEqual((card.quality, card.sales, card.price), ("普通", 17000, D("5.23")))
 
-    def test_advisor_failure_never_sends(self):
+    def test_advisor_review_is_visible_and_shipment_still_waits_for_confirmation(self):
         self.pipe.advisor_key = "fixture"
         with patch("purchase.advisor.ask", side_effect=[{"query": "大土豆"}, {"ok": False}]):
             status = self.pipe.process(self.plan, lambda *_: None)
-        self.assertIn("DeepSeek", status[1])
-        self.assertEqual(ManualCarts(self.pipe.root).pending(), [])
+        self.assertEqual(status[0], "awaiting_confirmation")
+        carts = ManualCarts(self.pipe.root)
+        pending, = carts.pending()
+        self.assertIn("DeepSeek", pending["reviewNote"])
         self.pipe.session.ship.assert_not_called()
-        with patch("purchase.advisor.ask", side_effect=[{"query": "大土豆"}, {"ok": True}]):
-            status = self.pipe.process(self.plan, lambda *_: None)
+        carts.confirm(pending["order"], pending["ticket"])
+        status = self.pipe.process(self.plan, lambda *_: None, confirmed_order=pending["order"])
         self.assertEqual(status[0], "done", status)
         self.assertEqual(sum(self.phone.counts.values()), 1)
+
+    def test_pending_click_can_be_recovered_with_later_verified_lines_from_the_same_order(self):
+        ledger = self.pipe.workflow.ledger
+        first = self.winner
+        second = replace(first, name="其他品项")
+        counts = {first.sku: 1, second.sku: 1}
+        ledger.reserve("first", "ordered", Bundle((Pack(first, 1),)), first.sku, {}, None)
+        ledger.reserve("second", "ordered", Bundle((Pack(second, 1),)), second.sku, {first.sku: 1}, None)
+        ledger.verify("second", "ordered", counts)
+        with self.assertRaisesRegex(Review, "待核对"):
+            ledger.verify("first", "ordered", {**counts, "extra": 1}, order_keys=("first", "second"))
+        self.assertTrue(ledger.verify("first", "ordered", counts, order_keys=("first", "second")).done)

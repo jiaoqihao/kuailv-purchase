@@ -89,7 +89,9 @@ def category_for(name, configured=""):
     return next(iter(found)) if term and len(found)==1 and found<=CATEGORIES.keys() else ""
 
 
-def search_words(name: str) -> str:
+def search_words(name: str, unit: str = "") -> str:
+    if unit in {"包", "袋", "盒", "箱", "桶", "瓶", "罐", "件", "份"}:
+        name = re.sub(rf"[（(]\s*{unit}\s*[）)]\s*$", "", name)
     term,_=_parse_name(name)
     if re.fullmatch(r"兰州包菜\s*[（(]\s*牛心菜\s*[）)]",term):
         return "牛心菜"
@@ -137,6 +139,8 @@ def prepare(db, path: Path, *, use_local=True) -> dict:
     categories = json.loads(config.read_text("utf-8-sig")) if use_local and config.is_file() else {}
     stores = {}
     for x, (key, name, unit, qty) in zip(lines, rows):
+        rule = categories.get(f"{x.order_id}/{x.item_code}", "")
+        category = rule.get("category", "") if isinstance(rule, dict) else rule
         org = x.ordering_org or x.organization
         known_name = configured_store(confirmed, org, x.warehouse)
         if known_name is None and org != x.organization:
@@ -151,8 +155,9 @@ def prepare(db, path: Path, *, use_local=True) -> dict:
             "row": x.row, "name": name, "unit": unit, "qty": qty,
             "order_id": x.order_id, "item_code": x.item_code,
             "spec": x.spec, "order_date": x.order_date,
-            "category": category_for(name, categories.get(f"{x.order_id}/{x.item_code}", "")),
-            "query": search_words(name), "restock": "补货" in name,
+            "category": category_for(name, category),
+            "allow_ungraded": isinstance(rule, dict) and rule.get("allow_ungraded") is True,
+            "query": search_words(name, unit), "restock": "补货" in name,
             "duplicate": counts[key, x.order_id, name.strip()] > 1,
         })
     overlap = 0

@@ -13,7 +13,7 @@ from .device import Review, UsbDevice
 from .download import DownloadSession, fetch_today
 from .history import History
 from .mobile import MobileShop
-from .plan import CATEGORIES, bind, fingerprint, open_db, prepare
+from .plan import CATEGORIES, bind, fingerprint, number, open_db, prepare
 from .stores import match_store
 
 
@@ -39,9 +39,6 @@ class Pipeline:
         self.phone = None
         self.limit = Decimal("100") if self.temp else limit
         self.db = open_db(self.root / "local.sqlite3")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS purchase_runs (
-            source TEXT PRIMARY KEY, stage TEXT NOT NULL, receipt TEXT UNIQUE,
-            updated TEXT DEFAULT CURRENT_TIMESTAMP)""")
         snapshots.initialize(self.db)
         self.workflow = CartWorkflow(self.db, self.device, self.root / "device-lock.sqlite3")
 
@@ -61,7 +58,7 @@ class Pipeline:
         if self.temp:
             self.temp.cleanup()
 
-    def run(self, report):
+    def run(self, report, *, confirmed_order=None):
         # 每轮演练使用独立的模拟订单、浏览器和购物车。
         if self.temp:
             self.session.close()
@@ -71,6 +68,15 @@ class Pipeline:
         self.phone = None
         self.workflow.invalidate()
         with device_lock(self.root / "scan-lock.sqlite3"):
+            if confirmed_order:
+                source = fingerprint(["restaurant", confirmed_order])
+                state = self.db.execute("SELECT stage FROM purchase_runs WHERE source=?", (source,)).fetchone()
+                require(self.mode == "direct" and snapshots.confirmed(self.db, source) and state,
+                        "未找到已确认付款的购物车快照")
+                if state[0] == "cart_shipped":
+                    report(6, f"{confirmed_order} · 此前已回填并发货")
+                    return "done", "已回填并发货，跳过重复确认"
+                require(state[0] == "cart_ready", "该单发货结果需核对，已阻止重复发送")
             if (
                 self.mode in ("production", "direct")
                 and self.db.execute(
@@ -79,8 +85,9 @@ class Pipeline:
                 ).fetchone()
             ):
                 raise Review("有尚未核清付款或发货结果的订单，正式采购已暂停，请核对快驴与供货商记录")
-            ready = {row[0] for row in self.db.execute(
-                "SELECT source FROM purchase_runs WHERE stage='cart_ready'"
+            ready = {source} if confirmed_order else {row[0] for row in self.db.execute(
+                """SELECT p.source FROM purchase_runs p JOIN manual_carts m ON m.source=p.source
+                   WHERE p.stage='cart_ready' AND m.confirmed IS NOT NULL"""
             )}
             report(1, "正在查询今日未处理订单，自动登录或复用已有会话")
             try:
@@ -102,9 +109,9 @@ class Pipeline:
                             if not self.order_only or line["order_id"] == self.order_only}
                 require(self.mode == "direct" and ready <= exported,
                         "未回填快照与今日订单不一致，请核对商龙状态")
-            return self.process(plan, report)
+            return self.process(plan, report, confirmed_order=confirmed_order)
 
-    def process(self, plan, report):
+    def process(self, plan, report, *, confirmed_order=None):
         groups = defaultdict(list)
         for store in plan["stores"]:
             for line in store["lines"]:
@@ -113,6 +120,9 @@ class Pipeline:
         if self.order_only:
             require(self.order_only in groups, "今日未处理订单中没有指定测试单，已停止")
             groups = {self.order_only: groups[self.order_only]}
+        if confirmed_order:
+            require(confirmed_order in groups, "今日未处理列表中找不到已确认付款的订单，请核对商龙")
+            groups = {confirmed_order: groups[confirmed_order]}
         mode = {
             "cart": "仅加购",
             "direct": "人工付款 · 快照回填",
@@ -127,7 +137,16 @@ class Pipeline:
             self.history.update(batch, order, stage, message, state)
             report(stage, message)
 
+        def finish(order, source, doc):
+            def progress(stage, message):
+                update(order, stage, message)
+
+            progress(5, f"已确认付款，按购物车快照 {doc['total']} 元回填")
+            self.writeback(doc, source, progress, stage="cart_shipped")
+            update(order, 6, "已确认付款，商龙已按快照回填并确认发货", "cart_shipped")
+
         completed = skipped = 0
+        awaiting = {}
         issues = []
         ready = {row[0] for row in self.db.execute("SELECT source FROM purchase_runs WHERE stage='cart_ready'")}
         queue = sorted(groups, key=lambda key: fingerprint(["restaurant", key]) not in ready)
@@ -136,7 +155,21 @@ class Pipeline:
         def available(key):
             store = groups[key][0][0]
             return (store.get("excluded") or not store["app"]
-                    or snapshots.pending_order(self.db, store["app"]) in (None, key))
+                    or (snapshots.pending_order(self.db, store["app"]) in (None, key)
+                        and snapshots.building_order(self.db, store["app"]) in (None, key)))
+
+        def finish_confirmed():
+            nonlocal completed
+            for key, (pending_source, doc) in list(awaiting.items()):
+                if not snapshots.confirmed(self.db, pending_source):
+                    continue
+                try:
+                    finish(key, pending_source, doc)
+                except (Review, ValueError, RuntimeError) as exc:
+                    update(key, None, str(exc), "review")
+                    raise
+                del awaiting[key]
+                completed += 1
 
         for index in range(1, len(groups) + 1):
             order = next((key for key in queue if available(key)), queue[0])
@@ -147,6 +180,8 @@ class Pipeline:
                 "SELECT stage FROM purchase_runs WHERE source=?", (source,)
             ).fetchone()
             resume = state and state[0] == "cart_ready" and self.mode == "direct"
+            if confirmed_order:
+                require(resume and snapshots.confirmed(self.db, source), "此订单尚未确认付款或快照已失效")
             if state and not resume:
                 if state[0] in ("shipped", "test_shipped", "cart_shipped"):
                     update(order, 6, "此前已处理，跳过重复单据", "skipped")
@@ -190,21 +225,28 @@ class Pipeline:
                     update(order, stage, message)
 
                 if not resume:
+                    building = snapshots.building_order(self.db, store["app"])
+                    require(building in (None, order), f"该门店有部分加购的订单 {building}，请先完成原单")
                     prior = snapshots.pending_order(self.db, store["app"])
                     if prior:
                         note = f"{store['app']} · 等待 {prior} 人工付款确认，保留购物车"
                         update(order, 3, note, "awaiting_payment")
                         require(self.wait_for_payment is not None and prior != order, note)
-                        self.wait_for_payment(lambda: snapshots.pending_order(self.db, store["app"]) is None
-                                              or today() != lines[0]["order_date"][:10])
-                        require(today() == lines[0]["order_date"][:10], "等待付款期间已跨日，请重新查询")
-                        require(not snapshots.pending_order(self.db, store["app"]), note)
+                        while snapshots.pending_order(self.db, store["app"]):
+                            self.wait_for_payment(lambda: not snapshots.pending_order(self.db, store["app"])
+                                                  or today() != lines[0]["order_date"][:10]
+                                                  or any(snapshots.confirmed(self.db, key) for key, _ in awaiting.values()))
+                            require(today() == lines[0]["order_date"][:10], "等待付款期间已跨日，请重新查询")
+                            finish_confirmed()
+                    finish_confirmed()
                     self.purchase(plan, store, order, source, lines, progress)
                 if self.mode == "direct":
                     doc = snapshots.load_document(self.db, source, store, order, today(), lines)
-                    progress(5, f"已保存购物车快照，商品合计 {doc['total']} 元，按快照回填")
-                    self.writeback(doc, source, progress, stage="cart_shipped")
-                    update(order, 6, "商龙已按快照确认发货，快驴由人工付款", "cart_shipped")
+                    if not snapshots.confirmed(self.db, source):
+                        awaiting[order] = (source, doc)
+                        update(order, 5, f"已保存购物车快照，商品合计 {doc['total']} 元，等待确认付款", "awaiting_confirmation")
+                        continue
+                    finish(order, source, doc)
                 elif self.mode == "cart":
                     update(order, 4, "已核对加购，未付款、未发货", "cart")
                 else:
@@ -215,14 +257,19 @@ class Pipeline:
             except (Review, ValueError, RuntimeError) as exc:
                 issues.append(f"第 {index} 单 · {exc}")
                 update(order, None, issues[-1], "review")
-                if self.db.execute("SELECT 1 FROM purchase_runs WHERE source=?", (source,)).fetchone():
+                if self.db.execute(
+                    "SELECT 1 FROM purchase_runs WHERE source=? OR (?='direct' AND stage='cart_filling')",
+                    (source, self.mode),
+                ).fetchone():
                     break
         if issues:
             for waiting in queue:
                 self.history.update(batch, waiting, None, "前序订单需要核实，本单未执行", "skipped")
             return "review", f"已处理 {completed} 单，需核对 {len(issues)} 单。{issues[0]}"
         if self.mode == "direct":
-            return "done", f"加购、回填及发货完成 {completed} 单，跳过 {skipped} 单。快驴由人工付款"
+            if awaiting:
+                return "awaiting_confirmation", f"已发货 {completed} 单，{len(awaiting)} 单等待确认付款，跳过 {skipped} 单"
+            return "done", f"已按快照回填并确认发货 {completed} 单，跳过 {skipped} 单"
         if self.mode == "cart":
             return "cart", f"已核对 {completed} 单购物车，跳过 {skipped} 单。未下单、支付或发货"
         return (
@@ -232,33 +279,57 @@ class Pipeline:
 
     def purchase(self, plan, store, order, source, lines, report):
         drafts, items, supplied = [], [], []
+        problems = []
+        self.workflow.match_names = (
+            lambda requested, candidates: advisor.match_names(self.advisor_key, requested, candidates)
+        ) if self.advisor_key and not self.temp else None
         for line in lines:
             require(line.get("category") in CATEGORIES, line["name"] + " 用餐类别缺失或冲突，请核对")
-        report(3, "核对门店，准备清空本单开始前的购物车")
+        report(3, "核对门店和本单购物车")
         has_pending = self.db.execute(
             "SELECT 1 FROM manual_carts WHERE confirmed IS NULL LIMIT 1"
         ).fetchone()
-        report(3, self.workflow.prepare_order(plan, store, lines, protect_phone=bool(has_pending)))
+        report(3, self.workflow.prepare_order(plan, store, lines, protect_phone=bool(has_pending),
+                                             order_ref=(source, order) if self.mode == "direct" else None))
         for line in lines:
-            if self.advisor_key and not self.temp:
-                report(3, "DeepSeek 正在核对商品搜索词")
-                term = advisor.suggest(self.advisor_key, line["name"], line["query"])
-                line = dict(
-                    line,
-                    original_query=line["query"],
-                    query=line["query"] if line["query"] in {"牛心菜", "大土豆"} else term,
-                )
-            report(3, f"正在搜索 {line['name']} · {line['category']} · {line['qty']}{line['unit']}")
-            preview = self.workflow.preview(
-                plan, store, line, multi_store=True, automatic=True, resume_cart=self.mode == "direct"
-            )
-            if preview["status"] == "already":
-                require(self.mode == "cart", "存在此前已加购的品项，请人工核对原购物车后再下单")
+            try:
+                if self.mode == "direct":
+                    line = dict(line, best_effort=True)
+                if self.advisor_key and not self.temp:
+                    report(3, "DeepSeek 正在核对商品搜索词")
+                    try:
+                        term = advisor.suggest(self.advisor_key, line["name"], line["query"])
+                    except Review as exc:
+                        if not line.get("best_effort"):
+                            raise
+                        report(3, f"{exc}，继续使用原搜索词")
+                        term = line["query"]
+                    line = dict(
+                        line,
+                        original_query=line["query"],
+                        query=line["query"] if line["query"] in {"牛心菜", "大土豆", "长豆角"} else term,
+                    )
+                bundle = self.workflow.add_order_line(plan, store, line, report, skip_done=self.mode == "cart")
+                if bundle is None:
+                    continue
+            except (Review, ValueError) as exc:
+                problem = f"{line['name']} · {exc}"
+                problems.append(problem)
+                report(3, problem)
+                if self.workflow.order_cart is None:
+                    break
                 continue
-            report(3, preview["message"])
-            selected = preview.get("selected")
-            require(selected, line["name"] + "： " + preview["message"])
-            option = next(o for o in preview["options"] if o["id"] == selected)
+            option = bundle.info()
+            amount = bundle.supplied_for(line)
+            actual = Decimal(amount.numerator) / Decimal(amount.denominator)
+            extra = actual - Decimal(line["qty"])
+            nearest_packs = []
+            if abs(extra) * 5 > Decimal(line["qty"]):
+                for pack in bundle.packs:
+                    size = pack.product.size_for(line)
+                    nearest_packs.append(dict(sku=pack.product.sku, count=pack.count,
+                                              size=number(Decimal(size.numerator) / Decimal(size.denominator))))
+            option["supplied"] = number(actual)
             items.extend(
                 Item(
                     option["title"],
@@ -271,11 +342,8 @@ class Pipeline:
                 )
                 for p in option["packs"]
             )
-            supplied.append({**line, "supplied": option["supplied"], "nearest_packs": option["nearest_packs"]})
-            drafts.append((line, preview, option))
-        require(len({i.sku for i in items}) == len(items), "多个品项指向同一商品，请核实")
-        for line, preview, option in drafts:
-            extra = Decimal(option["supplied"]) - Decimal(line["qty"])
+            supplied.append({**line, "supplied": option["supplied"], "nearest_packs": nearest_packs})
+            drafts.append((line, option))
             packs = " + ".join(f"{p['spec']} × {p['count']}" for p in option["packs"])
             report(
                 4,
@@ -283,44 +351,35 @@ class Pipeline:
                 + (f"（{'多' if extra > 0 else '少'} {abs(extra)}{line['unit']}）" if extra else ""),
             )
             report(4, f"{option['title']} · {packs} · 标价合计 {option['total']} 元")
-            if preview["status"] == "confirmed":
-                report(4, "购物车与原加购记录及本轮比价一致，跳过重复加购")
-                continue
-            selected = preview["selected"]
-            while True:
-                preview = self.workflow.step(plan, store, line, preview["ticket"], selected)
-                if preview.get("receipt"):
-                    report(
-                        4,
-                        line["name"]
-                        + " · "
-                        + "、".join(
-                            f"{p['spec']} 已加 {p['confirmed']}/{p['target']} 份"
-                            for p in preview["receipt"]
-                        ),
-                    )
-                if preview["status"] == "done":
-                    break
-                require(preview["status"] == "next", "购物车回读状态异常")
+        if problems:
+            raise Review(f"已核对 {len(supplied)} 个品项，{len(problems)} 个品项需核对。{problems[0]}")
+        require(len({i.sku for i in items}) == len(items), "多个品项指向同一商品，请核实")
+        cart = self.workflow.finish_order()
         if self.mode == "cart":
             report(4, "购物车数量已逐项回读")
             return
         day = today()
         require(all(row["order_date"][:10] == day for row in lines), "已跨日，请核对购物车")
 
+        review_note = ""
         if self.advisor_key or self.mode == "direct":
-            with device_lock(self.root / "device-lock.sqlite3"):
-                cart = self.workflow.shop_for(self.device(), store["app"]).cart({i.supplier for i in items})
             if self.mode == "direct":
                 doc = cart_shipment(order, day, supplied, items, cart)
-                payload = snapshots.capture(store, lines, items, cart, doc)
                 report(4, "已读取购物车快照，正在核对，请暂勿操作手机")
             if self.advisor_key and not self.temp:
                 report(4, "DeepSeek 正在独立复核购物车品种、等级与数量")
-                advisor.audit(self.advisor_key, supplied, items, cart)
-                report(4, "DeepSeek 购物车复核通过")
+                try:
+                    advisor.audit(self.advisor_key, supplied, items, cart)
+                except Review as exc:
+                    if self.mode != "direct":
+                        raise
+                    review_note = f"{exc}。请采购员对照实际加购明细后决定是否付款。"
+                    report(4, review_note)
+                else:
+                    report(4, "DeepSeek 购物车复核通过")
         if self.mode == "direct":
             require(today() == day, "已跨日，不能自动回填")
+            payload = snapshots.capture(store, lines, items, cart, doc, review_note=review_note)
             snapshots.publish(self.db, source, store, order, payload)
             report(5, f"{order} · 加购完成，可以人工付款")
             return
@@ -337,10 +396,8 @@ class Pipeline:
         def approve(quote):
             require(self.review, "付款模式未初始化")
             details = []
-            for line, _, option in drafts:
-                for pack, item in zip(
-                    option["packs"], [x for x in items if x.code == line["item_code"]], strict=True
-                ):
+            for line, option in drafts:
+                for item in (x for x in items if x.code == line["item_code"]):
                     rate = Decimal(option["total"]) / Decimal(option["supplied"])
                     details.append(
                         f"{line['name']} · 需求 {line['qty']}{line['unit']} / 实购 {option['supplied']}{line['unit']} · "
@@ -363,7 +420,6 @@ class Pipeline:
             require(today() == day, "已跨日，未提交订单")
 
         with device_lock(self.root / "device-lock.sqlite3"):
-            cart = self.workflow.shop_for(self.device(), store["app"]).cart({i.supplier for i in items})
             require(
                 cart.quantities == {i.sku: i.count for i in items}, "购物车与本单明细不一致，禁止结算"
             )
@@ -391,10 +447,12 @@ class Pipeline:
             require(doc["day"] == today(), "已跨日，不能自动回填")
             with self.db:
                 changed = self.db.execute(
-                    "UPDATE purchase_runs SET stage='cart_filling' WHERE source=? AND stage='cart_ready'",
+                    """UPDATE purchase_runs SET stage='cart_filling' WHERE source=? AND stage='cart_ready'
+                       AND EXISTS (SELECT 1 FROM manual_carts m
+                                   WHERE m.source=purchase_runs.source AND m.confirmed IS NOT NULL)""",
                     (source,),
                 ).rowcount
-                require(changed == 1, "本单已开始发货，请核实商龙状态")
+                require(changed == 1, "本单尚未确认付款或已经开始发货，请核实订单状态")
         self.session.ship(doc)
         with self.db:
             self.db.execute("UPDATE purchase_runs SET stage=? WHERE source=?", (stage, source))

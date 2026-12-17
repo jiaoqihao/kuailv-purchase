@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timedelta, timezone
 import secrets
 import re
@@ -24,6 +25,7 @@ class Scanner:
         self.lock = Condition()
         self.stopping = False
         self.pending = False
+        self.writebacks = deque()
         self.payments = payments and not interactive
         self.interactive = interactive
         self.decision = None
@@ -118,8 +120,14 @@ class Scanner:
                 self.lock.notify()
             return self.status()
 
-    def _queue(self, trigger):
-        self.pending = True
+    def queue_writeback(self, order):
+        with self.lock:
+            self.writebacks.append(order)
+            self.state["running"] = True
+            self.lock.notify_all()
+
+    def _queue(self, trigger, *, scan=True):
+        self.pending = scan
         if trigger == "定时":
             self.last_daily = self.due.date()
             self._schedule()
@@ -129,7 +137,7 @@ class Scanner:
             stage=0,
             events=[],
             trigger=trigger,
-            message="正在启动采购",
+            message="正在启动采购" if scan else "正在核对已确认付款的订单",
             count=self.state["count"] + 1,
             updated=clock(),
         )
@@ -148,7 +156,7 @@ class Scanner:
         try:
             while True:
                 with self.lock:
-                    while not self.pending and not self.stopping:
+                    while not self.pending and not self.writebacks and not self.stopping:
                         if self.due is None:
                             self.lock.wait()
                             continue
@@ -164,7 +172,12 @@ class Scanner:
                         self.lock.wait(min(delay, 30))
                     if self.stopping:
                         return
-                    self.pending = False
+                    order = None
+                    if self.pending:
+                        self.pending = False
+                    else:
+                        order = self.writebacks.popleft()
+                        self._queue("付款确认", scan=False)
                 try:
                     if runner is None:
                         runner = self.factory()
@@ -174,13 +187,16 @@ class Scanner:
                     if self.interactive:
                         runner.advisor_key = self.get_key()
                         runner.wait_for_payment = self.wait_for_payment
-                    result, message = runner.run(self.report)
+                    if order:
+                        result, message = runner.run(self.report, confirmed_order=order)
+                    else:
+                        result, message = runner.run(self.report)
                 except (ValueError, RuntimeError) as exc:
                     result, message = "review", str(exc)
                 except Exception:
                     result, message = "review", "本次执行异常，请核实浏览器、手机和订单状态"
                 with self.lock:
-                    self.state.update(running=False, result=result, message=message, updated=clock())
+                    self.state.update(running=bool(self.writebacks), result=result, message=message, updated=clock())
                     self._schedule()
                     self.lock.notify_all()
         finally:

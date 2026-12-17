@@ -216,6 +216,7 @@ class VirtualDevice:
         elif self.state == "home":
             self._node("首页", 35, 105)
             self._node("搜索", 863, 176, 185, ("editor",))
+            self._node("购物车", 700, 2270, 120, ("cart",))
         elif self.state == "editor":
             self._node(self.query, 60, 108, 732, kind="EditText", focused="true")
             self._node("搜索", 891, 108, 154, ("results",))

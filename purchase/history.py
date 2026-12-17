@@ -62,7 +62,7 @@ class History:
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(
                 """UPDATE activity SET state='skipped',message='任务中断，快照已由新批次接续'
-                   WHERE batch!=? AND order_id=? AND state IN ('running','awaiting_payment','waiting')""",
+                   WHERE batch!=? AND order_id=? AND state IN ('running','awaiting_payment','awaiting_confirmation','waiting')""",
                 (batch, order),
             )
 
@@ -72,7 +72,8 @@ class History:
             raise ValueError("采购记录标识无效")
         with closing(sqlite3.connect(self.path)) as db, db:
             removed = db.execute(
-                "DELETE FROM activity WHERE batch=? AND id=? AND state NOT IN ('waiting','running','awaiting_payment')",
+                """DELETE FROM activity WHERE batch=? AND id=?
+                   AND state NOT IN ('waiting','running','awaiting_payment','awaiting_confirmation')""",
                 (batch, record_id),
             ).rowcount
             if removed != 1:

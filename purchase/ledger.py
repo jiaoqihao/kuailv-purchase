@@ -21,17 +21,11 @@ def source_key(batch: str, store: str, line: dict) -> str:
 
 def request_hash(store: dict, line: dict) -> str:
     """分开记录来源和需求。相同来源改量或重新绑定后，不能沿用原结果。"""
-    return fingerprint(
-        [
-            store["app"],
-            line["name"],
-            line["qty"],
-            line["unit"],
-            line.get("spec", ""),
-            line.get("order_date", ""),
-            line.get("category", ""),
-        ]
-    )
+    fields = [store["app"], line["name"], line["qty"], line["unit"],
+              line.get("spec", ""), line.get("order_date", ""), line.get("category", "")]
+    if line.get("allow_ungraded") is True:
+        fields.append("允许按规格核对未标等级商品")
+    return fingerprint(fields)
 
 
 def cart_hash(values: dict[str, int]) -> str:
@@ -101,7 +95,20 @@ class Ledger:
             return None
         return Progress(row[0], row[1], json.loads(row[2]), json.loads(row[3]), *row[4:])
 
-    def verify(self, key: str, request: str, cart: dict[str, int]) -> Progress | None:
+    def _matches_order_cart(self, key, pending, cart, order_keys):
+        if key not in order_keys:
+            return False
+        expected = Counter()
+        for order_key in order_keys:
+            progress = self.get(order_key)
+            if progress:
+                if order_key != key and progress.pending:
+                    return False
+                expected.update(progress.confirmed)
+        expected[pending] += 1
+        return dict(expected) == cart
+
+    def verify(self, key: str, request: str, cart: dict[str, int], *, order_keys=()) -> Progress | None:
         state = self.get(key)
         if not state:
             return None
@@ -110,7 +117,7 @@ class Ledger:
         confirmed = Counter(state.confirmed)
         if state.pending:
             # 点击后超时也只核对回读。无法排除延迟生效时，绝不重放。
-            if state.expected_hash != cart_hash(cart):
+            if state.expected_hash != cart_hash(cart) and not self._matches_order_cart(key, state.pending, cart, order_keys):
                 raise Review("上次点击结果待核对，购物车与预期不符，已暂停重试")
             confirmed[state.pending] += 1
         if any(cart.get(sku, 0) != confirmed[sku] for sku in state.target):
@@ -138,6 +145,7 @@ class Ledger:
         sku: str,
         cart: dict[str, int],
         previous: Progress | None,
+        *, before=None,
     ) -> None:
         target = bundle.quantities
         if previous and (
@@ -154,6 +162,8 @@ class Ledger:
             raise Review("该规格已达到计划数量")
         expected = cart_hash({**cart, sku: cart.get(sku, 0) + 1})
         with self.db:
+            if before:
+                before()
             if previous:
                 changed = self.db.execute(
                     """

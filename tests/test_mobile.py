@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from io import BytesIO
 from unittest.mock import Mock, patch
 
@@ -9,7 +10,8 @@ from purchase import android
 from purchase.android import Node, Screen, PACKAGE
 from purchase.cart_screen import cart_view, read_full_cart
 from purchase.device import Frame, Review, UsbDevice
-from purchase.mobile import MobileShop
+from purchase.mobile import MobileShop, _ResultWindow
+from purchase.packing import sku_for
 from purchase.plus import plus_centers
 from purchase.simulation import VirtualDevice
 from purchase.stores import picker_target
@@ -95,6 +97,119 @@ class ImageTests(unittest.TestCase):
 
 
 class CartReadingTests(unittest.TestCase):
+    def test_cart_reads_ungraded_bundle_without_visible_supplier_using_order_evidence(self):
+        name = "[福年来]小馒头/奶香小馒头"
+        shown = frame("购物车", "管理", name, "1kg×6袋", "|", "¥13.38/kg", "\ue007", "仅剩3箱",
+                      "¥", "80.3", "/箱", "1", "没有更多了")
+        nodes = tuple(replace(node, kind="EditText") if node.text == "1" else node for node in shown.nodes)
+        shown = replace(shown, page=replace(shown.page, nodes=nodes))
+        sku = sku_for(name, "圣潞杰食品", "1kg×6袋")
+        found = cart_view(shown, "示例门店", evidence={sku: ("圣潞杰食品", "80.3")})
+        self.assertEqual(found.quantities, {sku: 1})
+        self.assertEqual(found.rows[0].price, Decimal("80.3"))
+
+    def test_ranked_window_counts_overlaps_once_and_excludes_eleventh_result(self):
+        results = [(f"商品{i}", 500 - i) for i in range(1, 15)]
+        window = _ResultWindow()
+        self.assertEqual(window.admit(tuple(results[:6])), 6)
+        self.assertEqual(window.admit(tuple(results[:4]), expanded=True), 4)
+        self.assertEqual(window.admit(tuple(results[2:8])), 6)
+        self.assertEqual(window.admit(tuple(results[6:12])), 4)
+        self.assertTrue(window.complete)
+        self.assertEqual(window.admit(tuple(results[10:])), 0)
+
+    def test_ranked_window_stops_when_the_next_screen_cannot_be_ordered(self):
+        window = _ResultWindow()
+        self.assertEqual(window.admit((("商品一", 100), ("商品二", 99))), 2)
+        self.assertEqual(window.admit((("另一商品", 80),)), 0)
+
+    def test_ranked_scan_only_returns_products_from_the_first_ten(self):
+        phone = Mock()
+        shop = MobileShop(phone, "示例门店")
+        shop._best_effort = True
+
+        def results(numbers):
+            labels = ["综合排序", "筛选"]
+            for i in numbers:
+                labels.extend(("玉米", f"月售{100-i}+", "5斤", f"¥{i}", f"商户{i}", "进店"))
+            return frame(*labels)
+
+        first, second = results(range(1, 7)), results(range(5, 12))
+        read = Mock(return_value=second)
+        line = {"query": "玉米", "category": "员工餐", "best_effort": True}
+        with patch.object(shop, "_validate_results"), patch("purchase.mobile._result_header", return_value=first.nodes[1]):
+            selected = shop._bounded_candidates(first, line, read)
+        self.assertEqual({p.supplier for p in selected}, {f"商户{i}" for i in range(1, 11)})
+        phone.scroll.assert_called_once_with(forward=True)
+
+    def test_search_restores_query_hidden_above_sticky_sales_bar(self):
+        phone = Mock()
+        shop = MobileShop(phone, "示例门店")
+        shop._verified = True
+        shop._last_search = "东北大米25kg"
+        labels = ("综合排序", "销量", "价格")
+        bar = tuple(Node(label, (40 + i * 240, 114, 215 + i * 240, 171), "TextView")
+                    for i, label in enumerate(labels))
+        scrolled = Frame(Screen(PACKAGE, labels, len(bar), bar), 1080, 2340)
+        term = Node(shop._last_search, (130, 82, 850, 138), "TextView")
+        restored = replace(scrolled, page=replace(scrolled.page, nodes=(term, *bar), texts=(term.text, *labels)))
+        editor = replace(term, kind="EditText", focused=True)
+        search = replace(scrolled, page=replace(scrolled.page, nodes=(editor,), texts=(editor.text,)))
+        phone.capture.side_effect = [restored, search]
+        self.assertEqual(shop._open_search(scrolled), search)
+        phone.scroll.assert_called_once_with(forward=False)
+        phone.tap.assert_called_once_with(term.center)
+        phone.back.assert_not_called()
+
+    def test_filled_cart_with_only_visual_home_tab_can_open_search(self):
+        phone = Mock()
+        shop = MobileShop(phone, "示例门店")
+        shop._verified = True
+        cart = frame("购物车", "管理")
+        home = frame("首页", "搜索")
+        editor = Node("", (130, 110, 850, 170), "EditText", focused=True)
+        search = replace(home, page=replace(home.page, nodes=(editor,), texts=("",)))
+        nav = [(75, 2302, "首页"), (294, 2303, "分类"), (510, 2303, "订单"),
+               (711, 2302, "购物车"), (942, 2302, "我的")]
+        phone.capture.side_effect = [cart, home, search]
+        with patch("purchase.visual_cards.region_text", return_value=nav):
+            self.assertEqual(shop._open_search(cart), search)
+        self.assertEqual(phone.tap.call_args_list[0].args, ((118, 2302),))
+        phone.back.assert_not_called()
+
+    def test_promoted_cart_pack_price_ignores_the_following_reference_price(self):
+        from purchase.cart_screen import _parse_item
+
+        row = _parse_item(["白头香葱水洗(自加工) 优质", "1斤", "|", "¥5.08/斤", "\ue007", "¥", "5.08", "/袋", "¥", "6.33"],
+                          "自营", 1)
+        self.assertEqual(row.price, Decimal("5.08"))
+
+    def test_image_only_home_cart_navigation_rechecks_the_tab_and_waits_for_cart(self):
+        phone = Mock()
+        shop = MobileShop(phone, "示例门店")
+        home = frame("首页", "搜索")
+        cart = frame("购物车", "管理", "购物车为空")
+        tabs = [(294, 2303, "分类"), (510, 2303, "订单"), (711, 2302, "购物车"), (942, 2302, "我的")]
+        phone.capture.side_effect = [home, home, cart]
+        with patch("purchase.visual_cards.region_text", return_value=tabs) as read:
+            self.assertEqual(shop._cart_page(home, protect_phone=True), cart)
+        phone.tap.assert_called_once_with((754, 2302))
+        phone.settle.assert_called_once()
+        self.assertEqual(read.call_count, 2)
+
+    def test_home_does_not_tap_if_cart_tab_moves_or_checkout_covers_it(self):
+        home = frame("首页", "搜索")
+        tabs = [(294, 2303, "分类"), (510, 2303, "订单"), (711, 2302, "购物车"), (942, 2302, "我的")]
+        for next_frame, second_tabs in [(home, tabs[:2] + [(730, 2302, "购物车")] + tabs[3:]),
+                                        (frame("首页", "搜索", "确认订单"), tabs)]:
+            with self.subTest(next_frame=next_frame.page.texts):
+                phone = Mock()
+                phone.capture.return_value = next_frame
+                shop = MobileShop(phone, "示例门店")
+                with patch("purchase.visual_cards.region_text", side_effect=[tabs, second_tabs]), self.assertRaises(Review):
+                    shop._cart_page(home)
+                phone.tap.assert_not_called()
+
     def test_scrolled_cart_requires_unique_overlap_and_returns_to_top(self):
         header = ("购物车", "管理")
         a = ("玉米", "5斤", "数量：3")
