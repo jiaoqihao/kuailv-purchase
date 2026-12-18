@@ -35,13 +35,13 @@ class History:
             for order, entries in groups.items():
                 items = [f"{row['name']} {row['qty']}{row['unit']}" for _, row in entries]
                 db.execute(
-                    "INSERT INTO activity VALUES(NULL,?,?,?,?,?,?,2,'waiting','已导出，等待比价')",
+                    "INSERT INTO activity VALUES(NULL,?,?,?,?,?,?,2,'waiting','已导出，等待处理')",
                     (
                         batch,
                         order,
                         entries[0][0]["org"],
                         json.dumps(items, ensure_ascii=False),
-                        mode,
+                        mode[order] if isinstance(mode, dict) else mode,
                         stamp(),
                     ),
                 )
@@ -57,6 +57,13 @@ class History:
             if not row:
                 raise ValueError("未找到对应的采购记录")
             db.execute("INSERT INTO events VALUES(NULL,?,?,?)", (row[0], at, message))
+
+    def settle(self, order, stage, message, state):
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT batch FROM activity WHERE order_id=? ORDER BY id DESC LIMIT 1",
+                             (order,)).fetchone()
+        if row:
+            self.update(row[0],order,stage,message,state)
 
     def resume(self, batch, order):
         with closing(sqlite3.connect(self.path)) as db, db:

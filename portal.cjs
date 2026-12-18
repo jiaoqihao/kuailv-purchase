@@ -70,7 +70,7 @@ async function serve(input, output, launch=launchSession, allowShipment=false, c
   requests.once('close',close);
   try {
     for await(const line of requests) {
-      const {day,dir,shipment}=JSON.parse(line);
+      const {day,dir,shipment,query}=JSON.parse(line);
       let stage='启动浏览器';
       try {
         const user=shipment?null:await credentials();
@@ -89,16 +89,22 @@ async function serve(input, output, launch=launchSession, allowShipment=false, c
           stage='核对并回填原单';
           if(!page.url().startsWith(ordersUrl))await gotoSite(page,ordersUrl);
           const api=require('./shipment.cjs');
-          if(allowShipment==='direct')await api.shipCart(page,shipment);
-          else await api.ship(page,shipment);
+          await api.ship(page,shipment);
         } else {
           if(session.offline) await gotoSite(page,ordersUrl);
           else {
             check(user||!session.background||inApp(page.url()),'已有 Chrome 窗口，本机尚未配置自动登录，未另开浏览器');
             await authenticate(page,user);
           }
-          stage='筛选当日未处理订单';
-          await download(page,day,dir,s=>{stage=s});
+          if(query){
+            check(allowShipment && query.day===day,'当前模式不允许查询发货状态');
+            stage='只读核实商龙发货结果';
+            const state=await require('./shipment.cjs').status(page,query);
+            await fs.writeFile(path.join(dir,'status.json'),JSON.stringify({day,order:query.order,state}),{flag:'wx'});
+          }else{
+            stage='筛选指定日期未处理订单';
+            await download(page,day,dir,s=>{stage=s});
+          }
         }
         output.write('ok\n');
       } catch(e) {

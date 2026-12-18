@@ -13,11 +13,11 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
 HERE = ROOT / "windows"
-BUILD = ROOT / "tools" / "windows-app"
+VERSION = "2.0.0"
+BUILD = ROOT / "tools" / "windows-app" / VERSION
 BUILD.mkdir(parents=True, exist_ok=True)
 OUT = ROOT / "output"
 OUT.mkdir(exist_ok=True)
-VERSION = "1.0.0"
 NAME = "KuailvHelper"
 APP = BUILD / "dist" / NAME
 RES = APP / "_internal"
@@ -47,7 +47,7 @@ def icon():
 def freeze():
     icon()
     version = BUILD / "version.txt"
-    version.write_text(f"""VSVersionInfo(ffi=FixedFileInfo(filevers=(1,0,0,0),prodvers=(1,0,0,0),
+    version.write_text(f"""VSVersionInfo(ffi=FixedFileInfo(filevers=(2,0,0,0),prodvers=(2,0,0,0),
     mask=0x3f,flags=0,OS=0x40004,fileType=1,subtype=0,date=(0,0)),
     kids=[StringFileInfo([StringTable('080404B0',[
       StringStruct('FileDescription','快驴采购助手'),StringStruct('ProductName','快驴采购助手'),
@@ -67,9 +67,13 @@ def freeze():
 def stage():
     # Explicit allow list. Do not copy the repository, browser profile, or user database.
     files = ["edi.cjs", "portal.cjs", "shipment.cjs", "supplier-login.cjs", "extract.cjs",
-             "rehearsal.cjs", "home.html", "rehearsal.html"]
+             "rehearsal.cjs", "home.html", "procurement-ui.js", "rehearsal.html"]
     for name in files:
         shutil.copy2(ROOT/name, RES/name)
+    prompts=RES/"purchase"/"agent"/"prompts"
+    prompts.mkdir(parents=True, exist_ok=True)
+    for source in (ROOT/"purchase"/"agent"/"prompts").glob("*.md"):
+        shutil.copy2(source,prompts/source.name)
     shutil.copy2(ICON, RES/ICON.name)
     shutil.copy2(NODE, RES/"node.exe")
     for package in ("playwright", "playwright-core"):
@@ -118,10 +122,13 @@ def installer():
     (BUILD/"uninstall.nsh").write_text("\n".join(commands), encoding="utf-8-sig")
     target=OUT/f"KuailvHelper-{VERSION}-Setup-x64.exe"
     with tempfile.TemporaryDirectory(prefix="bundle-",dir=BUILD) as temp:
-        subprocess.run([NODE, HERE/"login-transfer.cjs", "pack", temp],check=True)
+        options=[]
+        if "--with-login-transfer" in sys.argv:
+            subprocess.run([NODE, HERE/"login-transfer.cjs", "pack", temp],check=True)
+            options.append(f"/DTRANSFER={temp}")
         subprocess.run([nsis,"/V2","/INPUTCHARSET","UTF8",f"/DOUT={target}",
                         f"/DAPP={APP}",f"/DBUILD={BUILD}",f"/DVERSION={VERSION}",
-                        f"/DTRANSFER={temp}", HERE/"setup.nsi"],check=True)
+                        *options, HERE/"setup.nsi"],check=True)
     print(target, target.stat().st_size)
 
 

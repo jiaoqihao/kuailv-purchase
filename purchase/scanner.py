@@ -8,6 +8,9 @@ import secrets
 import re
 from threading import Condition, Thread
 
+from .agent.schemas import engine_name
+from . import cancellation
+
 
 def beijing_now():
     return datetime.now(timezone(timedelta(hours=8)))
@@ -18,19 +21,30 @@ def clock():
 
 
 class Scanner:
-    def __init__(self, factory, *, payments=False, interactive=False, now=beijing_now):
+    def __init__(self, factory, *, payments=False, interactive=False, now=beijing_now,
+                 settings=None, get_key=lambda: ""):
         self.factory = factory
         self.now = now
         self.last_daily = None
         self.lock = Condition()
         self.stopping = False
         self.pending = False
+        self.control = None
         self.writebacks = deque()
         self.payments = payments and not interactive
         self.interactive = interactive
+        self.settings = settings
+        self.get_key = get_key
+        self.get_config = None
+        engine = settings.read("purchase_engine", "program") if settings else "program"
+        engine_name(engine)
+        automatic = settings.read("auto_purchase", True) if interactive and settings else True
+        if type(automatic) is not bool:
+            raise ValueError("自动采购设置无效")
         self.decision = None
         self.due = None
         self.state = dict(
+            purchase_engine=engine, running_engine=engine, auto_purchase=automatic,
             payment="manual" if self.payments or interactive else "cart",
             approval=None,
             scan_time="20:00",
@@ -49,8 +63,14 @@ class Scanner:
 
     def status(self):
         with self.lock:
+            extra = {}
+            if self.control:
+                with self.control.lock:
+                    extra = dict(cancelToken=self.control.token, activeOrder=self.control.order,
+                                 cancelling=self.control.requested)
             return dict(
                 self.state,
+                **extra,
                 events=self.state["events"][:],
                 next=self.due.strftime("%Y-%m-%d %H:%M") if self.due else "",
             )
@@ -66,12 +86,42 @@ class Scanner:
             due += timedelta(days=1)
         self.due = due
 
+    def set_engine(self, engine):
+        engine_name(engine)
+        with self.lock:
+            if not self.interactive or not self.settings:
+                raise ValueError("请在人工付款工作台切换采购模式")
+            if self.state["running"]:
+                raise ValueError("任务正在执行，暂时不能切换采购模式")
+            self.settings.save("purchase_engine", engine)
+            self.state["purchase_engine"] = engine
+            return self.status()
+
+    def set_auto_purchase(self, enabled):
+        with self.lock:
+            if type(enabled) is not bool or not self.interactive or not self.settings:
+                raise ValueError("请在人工付款工作台设置自动采购开关")
+            if self.state["running"]:
+                raise ValueError("任务正在执行，请在结束后切换自动采购")
+            self.settings.save("auto_purchase", enabled)
+            self.state["auto_purchase"] = enabled
+            return self.status()
+
+    def _require_model(self):
+        if not self.state["auto_purchase"] or self.state["purchase_engine"] != "agent":
+            return
+        key = self.get_key()
+        if not (self.get_config().key(key) if self.get_config else key):
+            raise ValueError("智能体采购需要可用的多模态模型，请先配置 API Key 并测试连接")
+
     def schedule(self, scan_time, enabled):
         if type(enabled) is not bool or not isinstance(scan_time, str) or not re.fullmatch(
             r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", scan_time
         ):
             raise ValueError("请填写有效的每日扫描时间，格式为 HH:MM")
         with self.lock:
+            if enabled:
+                self._require_model()
             self.state.update(scan_time=scan_time, scheduled=enabled)
             self._schedule()
             self.lock.notify_all()
@@ -104,46 +154,79 @@ class Scanner:
             if not self.decision or self.stopping:
                 raise RuntimeError("已取消或超时，未提交订单，请核对购物车")
 
-    def wait_for_payment(self, released):
-        with self.lock:
-            while not self.stopping:
+    def wait_for_payment(self, released, runner=None):
+        # 同店下一单等待时，仍能在原扫描锁下受理读单、核对或已单独授权的回填请求。
+        while True:
+            with self.lock:
+                cancellation.check()
+                if self.stopping:
+                    raise RuntimeError("服务已关闭，待付款购物车已保留")
                 if released():
                     return
-                # 也识别另一个本机工作台提交的确认，不轮询手机。
-                self.lock.wait(timeout=2)
-            raise RuntimeError("服务已关闭，待付款购物车已保留")
+                if not runner or not self.writebacks:
+                    self.lock.wait(timeout=2)
+                    continue
+                order = self.writebacks.popleft()
+            previous = self.state["running_engine"]
+            try:
+                with cancellation.Control().scope():
+                    _,msg = runner.paid_job(order,self.report)
+                self.report(5,msg)
+            except (RuntimeError,ValueError) as exc:
+                self.report(5,str(exc))
+            finally:
+                self._show_engine(previous)
 
-    def start(self):
+    def stop_purchase(self, token):
         with self.lock:
+            if not self.interactive or not self.control:
+                raise ValueError("当前没有可撤销的采购任务")
+            self.control.stop(token)
+            self.state.update(message="正在停止采购，等待当前操作结束…")
+            self.lock.notify_all()
+            return self.status()
+
+    def start(self, *, expected_auto=None, retry=None):
+        with self.lock:
+            if expected_auto is not None and expected_auto is not self.state["auto_purchase"]:
+                raise ValueError("自动采购设置已改变，请核对当前开关后重试")
+            if retry and self.state["running"]:
+                raise ValueError("请等当前任务结束后再重新采购")
             if not self.state["running"]:
-                self._queue("手动")
+                self._require_model()
+                self._queue("手动", retry=retry)
                 self.lock.notify()
             return self.status()
 
     def queue_writeback(self, order):
         with self.lock:
-            self.writebacks.append(order)
+            if order not in self.writebacks:
+                self.writebacks.append(order)
             self.state["running"] = True
             self.lock.notify_all()
 
-    def _queue(self, trigger, *, scan=True):
+    def _queue(self, trigger, *, scan=True, retry=None):
         self.pending = scan
+        self.control = cancellation.Control(retry) if scan and self.interactive else None
         if trigger == "定时":
             self.last_daily = self.due.date()
             self._schedule()
         self.state.update(
             running=True,
+            running_engine=self.state["purchase_engine"],
             result="running",
             stage=0,
             events=[],
             trigger=trigger,
-            message="正在启动采购" if scan else "正在核对已确认付款的订单",
+            message=("正在启动采购" if self.state["auto_purchase"] else "正在读取采购需求")
+                    if scan else "正在核对已确认付款的订单",
             count=self.state["count"] + 1,
             updated=clock(),
         )
 
     def report(self, stage, message):
         with self.lock:
+            cancellation.check()
             if self.stopping:
                 raise RuntimeError("工作台正在关闭")
             if stage is not None:
@@ -186,22 +269,42 @@ class Scanner:
                         runner.payment = self.state["payment"]
                     if self.interactive:
                         runner.advisor_key = self.get_key()
-                        runner.wait_for_payment = self.wait_for_payment
+                        if self.get_config:
+                            runner.model_config = self.get_config()
+                        runner.wait_for_payment = lambda released: self.wait_for_payment(released,runner)
+                        runner.purchase_engine = self.state["purchase_engine"]
+                        runner.auto_purchase = self.state["auto_purchase"]
+                        runner.on_engine = self._show_engine
+                        if not order:
+                            self._require_model()
                     if order:
                         result, message = runner.run(self.report, confirmed_order=order)
+                    elif self.control:
+                        with self.control.scope():
+                            cancellation.check()
+                            result, message = runner.run(self.report)
+                            if result != "withdrawn":
+                                self.control.focus("")
                     else:
                         result, message = runner.run(self.report)
+                except cancellation.Interrupted:
+                    result, message = "withdrawn", "已停止本次扫描，未继续采购，保留快驴购物车"
                 except (ValueError, RuntimeError) as exc:
                     result, message = "review", str(exc)
                 except Exception:
                     result, message = "review", "本次执行异常，请核实浏览器、手机和订单状态"
                 with self.lock:
+                    self.control = None
                     self.state.update(running=bool(self.writebacks), result=result, message=message, updated=clock())
                     self._schedule()
                     self.lock.notify_all()
         finally:
             if runner:
                 runner.close()
+
+    def _show_engine(self, engine):
+        with self.lock:
+            self.state["running_engine"] = engine
 
     def close(self):
         with self.lock:

@@ -1,4 +1,4 @@
-"""只读查看 Android 当前窗口。控件文字只用于内存匹配，不写文件。"""
+"""只读查看 Android 当前窗口。由工作流单独管理本机诊断与订单证据。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -23,6 +24,8 @@ class Node:
     enabled: bool = True
     selected: bool = False
     focused: bool = False
+    clickable: bool = False
+    resource_id: str = field(default="", repr=False)
 
     @property
     def center(self) -> tuple[int, int]:
@@ -36,6 +39,8 @@ class Screen:
     texts: tuple[str, ...] = field(repr=False)
     count: int
     nodes: tuple[Node, ...] = field(default=(), repr=False)
+    tree: tuple = field(default=(), repr=False, compare=False)
+    sensitive: bool = field(default=False, repr=False)
 
 
 def _executable(adb: str | None) -> str:
@@ -64,25 +69,41 @@ def _executable(adb: str | None) -> str:
 
 def _read(executable: str, *args: str) -> bytes:
     # 不透传原始输出和异常，避免错误日志泄露设备序列号或当前窗口文字。
+    # Capture to temp files instead of pipes: on Windows the long-lived adb server can inherit pipe
+    # handles, making subprocess.run(timeout=...) block forever after killing a timed-out client.
     try:
-        result = subprocess.run(
-            [executable, *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("读取手机超时，请保持手机解锁且页面静止后重试。") from None
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            try:
+                result = subprocess.run(
+                    [executable, *args],
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                    timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("读取手机超时，请保持手机解锁且页面静止后重试。") from None
+            except OSError:
+                raise RuntimeError("无法启动 adb，请检查平台工具路径和运行权限。") from None
+            out.seek(0); stdout = out.read()
+            err.seek(0); stderr = err.read()
+            # Existing tests patch subprocess.run and return CompletedProcess with bytes in .stdout/.stderr.
+            if not stdout and getattr(result, "stdout", None):
+                stdout = result.stdout
+            if not stderr and getattr(result, "stderr", None):
+                stderr = result.stderr
+    except RuntimeError:
+        raise
     except OSError:
         raise RuntimeError("无法启动 adb，请检查平台工具路径和运行权限。") from None
     if result.returncode:
-        if b"more than one" in result.stderr:
+        if b"more than one" in stderr:
             raise RuntimeError("检测到多台 USB 设备，请只保留目标手机连接。")
-        if b"unauthorized" in result.stderr:
+        if b"unauthorized" in stderr:
             raise RuntimeError("请解锁手机并在手机端允许本机 USB 调试。")
         raise RuntimeError("adb 读取失败，请检查手机连接、USB 调试授权及页面状态。")
-    return result.stdout
+    return stdout
 
 
 def devices(adb: str | None = None) -> dict[str, str]:
@@ -118,14 +139,18 @@ def parse_screen(xml: str | bytes) -> Screen:
         package = ""
     texts: list[str] = []
     labels: list[Node] = []
-    pending = list(reversed(root.findall("node")))
+    tree = []
+    sensitive = False
+    pending = [(n, -1) for n in reversed(root.findall("node"))]
     while pending:
-        node = pending.pop()
+        node, parent = pending.pop()
+        if node.get("password", "").lower() == "true":
+            sensitive = True
         if (node.get("password", "").lower() == "true"
                 or node.get("visible-to-user", "").lower() == "false"
                 or node.get("package", package) != package):
             continue
-        pending.extend(reversed(node.findall("node")))
+        pending.extend((child, len(tree)) for child in reversed(node.findall("node")))
         for key in ("text", "content-desc", "hint"):
             value = node.get(key, "").strip()
             if value:
@@ -133,6 +158,9 @@ def parse_screen(xml: str | bytes) -> Screen:
         label = node.get("text", "").strip() or node.get("content-desc", "").strip()
         bounds = re.fullmatch(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", node.get("bounds", ""))
         kind = node.get("class", "").rsplit(".", 1)[-1]
+        clickable = node.get("clickable") == "true"
+        resource = node.get("resource-id", "")
+        tree.append((parent, kind, label, node.get("bounds", ""), clickable, resource))
         if (label or kind == "EditText") and bounds:
             x1, y1, x2, y2 = map(int, bounds.groups())
             if x1 < x2 and y1 < y2:
@@ -141,8 +169,9 @@ def parse_screen(xml: str | bytes) -> Screen:
                     enabled=node.get("enabled", "true") == "true",
                     selected=node.get("selected") == "true" or node.get("checked") == "true",
                     focused=node.get("focused") == "true",
+                    clickable=clickable, resource_id=resource,
                 ))
-    return Screen(package, tuple(texts), len(nodes), tuple(labels))
+    return Screen(package, tuple(texts), len(nodes), tuple(labels), tuple(tree), sensitive)
 
 
 def _check_foreground(executable: str) -> None:

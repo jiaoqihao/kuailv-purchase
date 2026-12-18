@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 import time
 
-from . import android
+from . import android, cancellation
 from .android import PACKAGE, Node, Screen
 
 Point = tuple[int, int]
@@ -67,6 +67,7 @@ class UsbDevice:
         return raw
 
     def _guard(self) -> None:
+        cancellation.check()
         if self._serial() != self.identity:
             raise Review("USB 设备已变更，请重新预览")
         android._check_foreground(self.adb)
@@ -87,12 +88,15 @@ class UsbDevice:
         return Frame(page, self.width, self.height)
 
     def image(self):
-        from io import BytesIO
-        from PIL import Image
-
         self._guard()
         raw = android._read(self.adb, "-s", self.identity, "exec-out", "screencap", "-p")
         self._guard()
+        return self._bitmap(raw)
+
+    def _bitmap(self, raw):
+        from io import BytesIO
+        from PIL import Image
+
         try:
             with Image.open(BytesIO(raw)) as bitmap:
                 if bitmap.size != (self.width, self.height):
@@ -101,8 +105,26 @@ class UsbDevice:
         except OSError:
             raise Review("无法读取快驴页面图标") from None
 
+    def observe(self):
+        """连续取层级与截图，前后校验设备。空树只可用于视觉观察，不能直接点击。"""
+        self._guard()
+        try:
+            raw = self.ui.dump_hierarchy(compressed=False, root_in_active=True)
+        except Exception:
+            raise Review("读取控件失败，请核对 USB 连接") from None
+        if "<hierarchy" in raw and "<node" not in raw and "</hierarchy>" in raw:
+            page = Screen(PACKAGE, (), 0)
+        else:
+            page = android.parse_screen(raw)
+        if page.package != PACKAGE or page.sensitive or self.width >= self.height:
+            raise Review("请退出登录、验证或其他应用，保持快驴竖屏")
+        png = android._read(self.adb, "-s", self.identity, "exec-out", "screencap", "-p")
+        self._guard()
+        return Frame(page, self.width, self.height), self._bitmap(png)
+
     def _input(self, *args: str) -> None:
         self._guard()
+        cancellation.check()
         android._read(self.adb, "-s", self.identity, "shell", "input", *args)
         self.settle()
 
@@ -114,6 +136,9 @@ class UsbDevice:
 
     def back(self) -> None:
         self._input("keyevent", "KEYCODE_BACK")
+
+    def submit_search(self) -> None:
+        self._input("keyevent", "KEYCODE_SEARCH")
 
     def scroll(self, *, forward: bool) -> None:
         # 控制移动幅度，给下一屏保留重叠商品，避开顶部筛选区和底部结算区。
@@ -129,8 +154,9 @@ class UsbDevice:
             field = self.ui(packageName=PACKAGE, className="android.widget.EditText", focused=True)
             if field.count != 1 or field.info.get("password"):
                 raise Review("无法唯一定位搜索输入框")
+            cancellation.check()
             field.set_text(text, timeout=2)
-        except Review:
+        except (Review, cancellation.Interrupted):
             raise
         except Exception:
             raise Review("输入中文搜索词失败，请检查手机上的搜索框") from None

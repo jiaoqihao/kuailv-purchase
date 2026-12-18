@@ -17,6 +17,40 @@ from purchase.simulation import VirtualDevice
 from purchase.stores import picker_target
 
 
+class BatchAddTests(unittest.TestCase):
+    def test_batch_persists_before_clicks_and_verifies_count_once(self):
+        device = Mock()
+        shop = MobileShop(device, "东店")
+        selection = Mock()
+        selection.plus.return_value = (500, 500)
+        selection.frame.contains.return_value = True
+        selection.quantity.return_value = 3
+        shop.locate_addition = Mock(return_value=(500, 500))
+        shop._select = Mock(return_value=selection)
+        calls = []
+        device.tap.side_effect = lambda _: calls.append("tap")
+        product = Mock(); product.stock_limit = None
+        shop.add_many("搜索", product, lambda: calls.append("reserve"), expected_count=0, count=3)
+        self.assertEqual(calls, ["reserve", "tap", "tap", "tap"])
+        selection.quantity.assert_called_once()
+
+    def test_changed_plus_stops_batch_before_another_tap(self):
+        device = Mock()
+        shop = MobileShop(device, "东店")
+        initial, changed = Mock(), Mock()
+        changed.plus.return_value = (550, 500)
+        changed.frame.contains.return_value = True
+        initial.plus.return_value = (500, 500)
+        initial.frame.contains.return_value = True
+        initial.quantity.return_value = 0
+        shop.locate_addition = Mock(return_value=(500, 500))
+        shop._select = Mock(side_effect=[initial, changed])
+        product = Mock(); product.stock_limit = None
+        with self.assertRaisesRegex(Review, "发生变化"):
+            shop.add_many("搜索", product, lambda: None, expected_count=0, count=3)
+        device.tap.assert_called_once()
+
+
 def frame(*labels):
     nodes = tuple(
         Node(text, (80, 100 + i * 60, 375, 148 + i * 60), "TextView") for i, text in enumerate(labels)
@@ -123,6 +157,25 @@ class CartReadingTests(unittest.TestCase):
         self.assertEqual(window.admit((("商品一", 100), ("商品二", 99))), 2)
         self.assertEqual(window.admit((("另一商品", 80),)), 0)
 
+    def test_partial_card_keeps_title_after_neighbor_expansion(self):
+        shown=frame("综合排序","筛选","芥蓝 普通","普通","\ue066","瑕疵率<7%","月售2000+","原产地")
+        self.assertEqual(MobileShop._title_above_sale(shown,6),"芥蓝 普通")
+        before=(("菜心 优质",3000),("芥蓝 普通",2000),("苋菜",500))
+        window=_ResultWindow()
+        self.assertEqual(window.admit(before),3)
+        self.assertEqual(window.admit((before[0],(MobileShop._title_above_sale(shown,6),2000)),expanded=True),2)
+
+    def test_cart_opened_over_editor_has_back_and_no_hidden_buttons(self):
+        from purchase.mobile import active_layer
+        from purchase.agent.navigation import _front_cart
+        raw=frame("老页面","搜索","\ue005","\ue058","分店地址","\ue059","管理","全选","去结算")
+        nodes=raw.nodes[:2]+tuple(replace(v,bounds=(15+100*i,100,85+100*i,135))
+                                  for i,v in enumerate(raw.nodes[2:7]))+raw.nodes[7:]
+        active=active_layer(replace(raw,page=replace(raw.page,nodes=nodes)))
+        self.assertTrue(_front_cart(active))
+        self.assertNotIn("搜索", active.page.texts)
+        self.assertEqual(active.page.texts[0],"\ue005")
+
     def test_ranked_scan_only_returns_products_from_the_first_ten(self):
         phone = Mock()
         shop = MobileShop(phone, "示例门店")
@@ -160,6 +213,24 @@ class CartReadingTests(unittest.TestCase):
         phone.scroll.assert_called_once_with(forward=False)
         phone.tap.assert_called_once_with(term.center)
         phone.back.assert_not_called()
+
+    def test_back_to_previous_results_focuses_unique_visible_previous_query(self):
+        phone = Mock()
+        shop = MobileShop(phone, "示例门店")
+        shop._verified = True
+        shop._last_search = "外婆菜"
+        labels = ("综合排序", "销量", "价格")
+        bar = tuple(Node(label, (40 + i * 240, 220, 215 + i * 240, 275), "TextView")
+                    for i, label in enumerate(labels))
+        scrolled = Frame(Screen(PACKAGE, labels, len(bar), bar), 1080, 2340)
+        term = Node("上次商品", (130, 82, 850, 138), "TextView")
+        previous = replace(scrolled, page=replace(scrolled.page, nodes=(term, *bar), texts=(term.text, *labels)))
+        editor = replace(term, kind="EditText", focused=True)
+        search = replace(scrolled, page=replace(scrolled.page, nodes=(editor,), texts=(editor.text,)))
+        phone.capture.side_effect = [previous, search]
+        self.assertEqual(shop._open_search(scrolled), search)
+        phone.back.assert_called_once()
+        phone.tap.assert_called_once_with(term.center)
 
     def test_filled_cart_with_only_visual_home_tab_can_open_search(self):
         phone = Mock()

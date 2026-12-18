@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import HTTPServer
 
 import workbench as app
 
@@ -45,6 +44,14 @@ def self_test():
     import uiautomator2
     from purchase.download import DownloadSession, fetch_today
     from purchase.orders import load_orders
+    from purchase.agent.model import PROMPTS
+    from purchase.agent.packaging import parse_package
+    from purchase.agent.receipt_reader import ReceiptReader
+    from purchase.agent.orchestrator import DecisionLoop
+    from purchase.agent.reconciliation import shipping_document
+    from purchase.agent.replay import view
+    from purchase.agent.audit import audit
+    from purchase.agent.photos import comparison
     from importlib.resources import files
 
     assert files("uiautomator2").joinpath("assets/u2.apk").is_file()
@@ -52,7 +59,24 @@ def self_test():
     subprocess.run([os.environ["KUAILV_ADB"], "version"], timeout=12, check=True,
                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     assert (ROOT / "defaults" / "stores.json").is_file()
+    assert (ROOT / "procurement-ui.js").is_file()
+    assert parse_package("1kg×6袋/箱").convert("斤")==12
+    for name in ("intent","observer","buyer","recovery","reviewer","reselect"):
+        assert (PROMPTS/(name+".md")).read_text("utf-8").strip()
     with tempfile.TemporaryDirectory() as temp:
+        app.DATA=Path(temp)
+        os.environ["LOCALAPPDATA"]=temp
+        desk=app.Home("interactive",None,None)
+        try:
+            html=desk.html()
+            assert all(term in html for term in ("程序采购","智能体采购","自动采购","autoPurchase",
+                                                  "智能体系统提示词","orderTable","购买记录","tracePanel",
+                                                  "撤销本次采购","stopPurchase"))
+            assert desk.dispatch("status",{})["purchase_engine"]=="program"
+            assert desk.dispatch("purchase-engine",{"purchase_engine":"agent"})["purchase_engine"]=="agent"
+            assert desk.dispatch("purchase-engine",{"purchase_engine":"program"})["purchase_engine"]=="program"
+        finally:
+            desk.scanner.close()
         session = DownloadSession(mode="rehearsal")
         try:
             assert len(load_orders(fetch_today(Path(temp), session=session))) == 2
@@ -64,9 +88,9 @@ def launch(show, quit_event):
     import pystray
     from PIL import Image
     try:
-        http = HTTPServer(("127.0.0.1", 8775), app.Handler)
+        http = app.WorkbenchServer(("127.0.0.1", 8775), app.Handler)
     except OSError:
-        http = HTTPServer(("127.0.0.1", 0), app.Handler)
+        http = app.WorkbenchServer(("127.0.0.1", 0), app.Handler)
     with http:
         desk = http.desk = app.Home("interactive", None, None)
         url = f"http://127.0.0.1:{http.server_port}/"

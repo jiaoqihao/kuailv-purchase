@@ -122,6 +122,41 @@ class PackingTests(unittest.TestCase):
         (option,) = choices(line, [five, three], round_up=True)
         self.assertEqual(option.quantities, {three.sku: 3})
 
+    def test_best_effort_prefers_quality_but_accepts_ungraded_or_other_quality(self):
+        line = dict(self.line, qty="5", category="客用餐", best_effort=True)
+        preferred = replace(self.five, quality="优质", supplier="甲", sales=200, price=D("12"))
+        ungraded = replace(self.five, quality="", supplier="乙", sales=300, price=D("9"))
+        other = replace(self.five, quality="普通", supplier="丙", sales=250, price=D("10"))
+        options = choices(line, [ungraded, other, preferred], round_up=True)
+        self.assertEqual(options[0].packs[0].product.quality, "优质")
+        self.assertEqual(choices(line, [ungraded], round_up=True)[0].packs[0].product.quality, "")
+        self.assertEqual(choices(line, [other], round_up=True)[0].packs[0].product.quality, "普通")
+
+    def test_branded_condiments_and_explicit_per_bag_weight(self):
+        line = {"query": "海天上等蚝油700g", "category": "客用餐", "best_effort": True}
+        self.assertTrue(matches(line, "[海天]上等蚝油700g", ""))
+        self.assertFalse(matches(line, "[海天]上等蚝油1kg", ""))
+        self.assertFalse(matches(line, "[其他]上等蚝油700g", ""))
+        dish = {"query": "外婆菜", "qty": "6", "unit": "斤", "category": "员工餐", "best_effort": True}
+        self.assertTrue(matches(dish, "湘西外婆菜200g/袋", ""))
+        self.assertFalse(matches(dish, "湘西外婆菜肉末200g/袋", ""))
+        product = Product("湘西外婆菜200g/袋", "甲", "10袋", D(10), "袋", D(15), sales=300)
+        self.assertEqual(product.size_for(dish), 4)
+        self.assertIsNone(replace(product, name="湘西外婆菜200g/袋或250g/袋").size_for(dish))
+        self.assertEqual(choices(dish, [product], round_up=True)[0].quantities[product.sku], 2)
+
+    def test_ocr_ungraded_bottles_and_single_bag_require_bound_price_and_seller(self):
+        words = [(346,470,"[海天]上等蚝油700g"),(346,530,"月售800+"),
+                 (346,620,"12瓶¥63.24"),(600,620,"¥5.27/瓶"),(346,720,"示例商户进店")]
+        (card,) = visual_cards(words, 1080, allow_ungraded=True)
+        self.assertEqual((card.products[0].spec, card.products[0].price), ("12瓶", D("63.24")))
+        single = [(346,470,"湘西外婆菜200g/袋"),(346,530,"月售300+"),
+                  (346,620,"1袋¥1.73"),(346,720,"示例商户进店")]
+        (card,) = visual_cards(single, 1080, allow_ungraded=True)
+        self.assertEqual((card.products[0].spec, card.products[0].price), ("1袋", D("1.73")))
+        (card,) = visual_cards(words[:-1], 1080, allow_ungraded=True)
+        self.assertEqual(card.products, ())
+
     def test_best_effort_prefers_the_requested_rice_weight_in_equivalent_units(self):
         line = {"query": "大米", "qty": "1", "unit": "袋", "category": "员工餐",
                 "spec": "25kg/袋", "best_effort": True}

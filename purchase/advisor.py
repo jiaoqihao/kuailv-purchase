@@ -1,11 +1,50 @@
 """DeepSeek 仅接收商品属性，不能发起手机操作或放宽采购规则。"""
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+from hashlib import sha256
+import time
 import os
 import re
 from urllib import request, error
 from .device import Review
 from .plan import CATEGORIES
+from .history import stamp
+
+
+_usage_target = ContextVar("program_advisor_usage", default=None)
+
+
+@contextmanager
+def monitor(db, source, code):
+    token = _usage_target.set((db,source,code))
+    try:
+        yield
+    finally:
+        _usage_target.reset(token)
+
+
+def _record(body, fields, start, at, usage, succeeded):
+    target = _usage_target.get()
+    if not target:
+        return
+    db,source,code=target
+    from .agent.model import Config
+    from .agent.schemas import encode
+    role="audit" if "cart" in fields else "match_names" if "candidates" in fields else "suggest"
+    record=dict(at=at, model=body["model"], role=role, thinking=False,
+                prompt_version=sha256(body["messages"][0]["content"].encode()).hexdigest()[:12],
+                ms=round((time.monotonic()-start)*1000),attempt=1,error="" if succeeded else "请求或解析失败",
+                cost=None,prompt_tokens=0,completion_tokens=0,cached_tokens=0)
+    try:
+        if isinstance(usage,dict) and "prompt_tokens" in usage and "completion_tokens" in usage:
+            record.update(cost=Config().fee(usage,at),prompt_tokens=usage["prompt_tokens"],
+                          completion_tokens=usage["completion_tokens"],cached_tokens=usage.get("prompt_cache_hit_tokens",0))
+    except (TypeError,ValueError):
+        record["error"]="接口用量字段无法核算"
+    with db:
+        db.execute("INSERT INTO agent_usage VALUES(NULL,?,?,?,?)",(source,code,at,encode(record)))
 
 
 def environment_key():
@@ -18,6 +57,8 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 
 def ask(key, task, fields):
+    from .cancellation import check
+    check()
     payload = json.dumps(fields, ensure_ascii=False)
     if len(payload) > 4800 or re.search(
         r"(?:\d[ \-]*){7}|电话|收货|地址|联系人|街道|https?://|@|[路街巷弄]\s*\d|[栋幢室]", payload
@@ -38,6 +79,7 @@ def ask(key, task, fields):
             {"role": "user", "content": payload},
         ],
     )
+    start,at,usage,success=time.monotonic(),stamp(),None,False
     try:
         req = request.Request(
             "https://api.deepseek.com/chat/completions",
@@ -45,15 +87,20 @@ def ask(key, task, fields):
             headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         )
         with request.build_opener(NoRedirect()).open(req, timeout=20) as response:
-            answer = json.loads(response.read(65536))["choices"][0]
+            raw = json.loads(response.read(65536))
+            usage = raw.get("usage") if isinstance(raw,dict) else None
+            answer = raw["choices"][0]
         data = json.loads(answer["message"]["content"])
         if not isinstance(data, dict) or answer.get("finish_reason") != "stop":
             raise ValueError
+        success=True
         return data
     except error.HTTPError as e:
         raise Review(f"DeepSeek 请求失败（HTTP {e.code}），请核对 API Key、余额或限流状态") from None
     except (OSError, ValueError, TypeError, KeyError, IndexError):
         raise Review("DeepSeek 暂不可用或返回格式异常，请检查连接后重试") from None
+    finally:
+        _record(body,fields,start,at,usage,success)
 
 
 def suggest(key, name, normalized):

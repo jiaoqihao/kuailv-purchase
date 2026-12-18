@@ -69,6 +69,8 @@ class Ledger:
         db.execute("""CREATE TABLE IF NOT EXISTS cart_evidence (
             source TEXT NOT NULL, sku TEXT NOT NULL, supplier TEXT NOT NULL, price TEXT NOT NULL,
             PRIMARY KEY(source, sku))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS cart_batch_intents (
+            source TEXT PRIMARY KEY, sku TEXT NOT NULL, count INTEGER NOT NULL CHECK(count > 0))""")
 
     def evidence(self, keys):
         # 仅使用同单已点击或正在核验的 SKU，不凭价格猜商户。
@@ -95,7 +97,7 @@ class Ledger:
             return None
         return Progress(row[0], row[1], json.loads(row[2]), json.loads(row[3]), *row[4:])
 
-    def _matches_order_cart(self, key, pending, cart, order_keys):
+    def _matches_order_cart(self, key, pending, cart, order_keys, count=1):
         if key not in order_keys:
             return False
         expected = Counter()
@@ -105,7 +107,7 @@ class Ledger:
                 if order_key != key and progress.pending:
                     return False
                 expected.update(progress.confirmed)
-        expected[pending] += 1
+        expected[pending] += count
         return dict(expected) == cart
 
     def verify(self, key: str, request: str, cart: dict[str, int], *, order_keys=()) -> Progress | None:
@@ -116,10 +118,14 @@ class Ledger:
             raise Review("相同订单的门店、品项或数量已改变，请对照原购物车核实")
         confirmed = Counter(state.confirmed)
         if state.pending:
+            batch = self.db.execute("SELECT sku,count FROM cart_batch_intents WHERE source=?", (key,)).fetchone()
+            if batch and batch[0] != state.pending:
+                raise Review("批量加购凭据与待核对商品不符")
+            count = batch[1] if batch else 1
             # 点击后超时也只核对回读。无法排除延迟生效时，绝不重放。
-            if state.expected_hash != cart_hash(cart) and not self._matches_order_cart(key, state.pending, cart, order_keys):
+            if state.expected_hash != cart_hash(cart) and not self._matches_order_cart(key, state.pending, cart, order_keys, count):
                 raise Review("上次点击结果待核对，购物车与预期不符，已暂停重试")
-            confirmed[state.pending] += 1
+            confirmed[state.pending] += count
         if any(cart.get(sku, 0) != confirmed[sku] for sku in state.target):
             raise Review("购物车与此前已确认的数量不符，请核对是否已下单或手动改量")
         if state.pending:
@@ -134,6 +140,7 @@ class Ledger:
                 ).rowcount
                 if changed != 1:
                     raise Review("另一个任务正在核对相同商品，请重新预览")
+                self.db.execute("DELETE FROM cart_batch_intents WHERE source=?", (key,))
             return self.get(key)
         return state
 
@@ -145,10 +152,17 @@ class Ledger:
         sku: str,
         cart: dict[str, int],
         previous: Progress | None,
-        *, before=None,
+        *, before=None, split=None, count=1,
     ) -> None:
         target = bundle.quantities
-        if previous and (
+        if split is not None:
+            # 仅保留已逐次核实的增量，新 SKU 只能从零开始。本次变更与下一次点击意图同事务。
+            if (not previous or previous.pending or previous.request != request or not split
+                    or split != previous.confirmed or sku in split
+                    or target != {**split, sku:target.get(sku)}
+                    or any(cart.get(k) != n for k,n in split.items())):
+                raise Review("部分采购记录与续购计划不一致")
+        elif previous and (
             previous.request != request
             or previous.pending
             or previous.signature != bundle.signature
@@ -158,13 +172,19 @@ class Ledger:
         counts = previous.confirmed if previous else {}
         if any(cart.get(k, 0) != counts.get(k, 0) for k in target):
             raise Review("购物车中已存在同款或数量已变化")
-        if sku not in target or cart.get(sku, 0) >= target[sku]:
+        if type(count) is not int or count < 1 or sku not in target or cart.get(sku, 0) + count > target[sku]:
             raise Review("该规格已达到计划数量")
-        expected = cart_hash({**cart, sku: cart.get(sku, 0) + 1})
+        expected = cart_hash({**cart, sku: cart.get(sku, 0) + count})
         with self.db:
             if before:
                 before()
-            if previous:
+            if previous and split is not None:
+                changed = self.db.execute(
+                    """UPDATE cart_progress SET signature=?,target=?,pending=?,expected_hash=?,revision=revision+1,
+                    updated=CURRENT_TIMESTAMP WHERE source=? AND signature=? AND revision=? AND pending=''""",
+                    (bundle.signature,json.dumps(target),sku,expected,key,previous.signature,previous.revision),
+                ).rowcount
+            elif previous:
                 changed = self.db.execute(
                     """
                     UPDATE cart_progress SET pending=?, expected_hash=?, revision=revision+1,
@@ -185,6 +205,8 @@ class Ledger:
                 ).rowcount
             if changed != 1:
                 raise Review("同一订单已开始处理，请先核对购物车")
+            if count > 1:
+                self.db.execute("INSERT INTO cart_batch_intents VALUES(?,?,?)", (key, sku, count))
             product = next(p.product for p in bundle.packs if p.product.sku == sku)
             self.db.execute("INSERT OR REPLACE INTO cart_evidence VALUES(?,?,?,?)",
                             (key, sku, product.supplier, str(product.price)))

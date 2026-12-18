@@ -1,4 +1,4 @@
-"""人工付款的购物车快照。付款确认与商龙发货是两个独立状态。"""
+"""保存付款前的原单需求或加购明细。付款确认与商龙发货是两个独立状态。"""
 
 from contextlib import closing
 import json
@@ -10,9 +10,12 @@ from .history import stamp
 from .ledger import request_hash
 from .packing import clean
 from .plan import fingerprint, number
+from .agent import checkpoint
 
 
 def initialize(db):
+    from .cancellation import initialize as initialize_withdrawals
+    initialize_withdrawals(db)
     db.execute("""CREATE TABLE IF NOT EXISTS purchase_runs (
         source TEXT PRIMARY KEY, stage TEXT NOT NULL, receipt TEXT UNIQUE,
         updated TEXT DEFAULT CURRENT_TIMESTAMP)""")
@@ -69,12 +72,13 @@ def capture(store, lines, items, cart, doc, *, review_note=""):
     for row in cart.rows:
         item = by_sku[row.sku]
         original = originals[item.code]
-        packs.append(dict(name=row.name, supplier=row.supplier, spec=row.spec, count=row.count,
+        packs.append(dict(code=item.code, name=row.name, supplier=row.supplier, spec=row.spec, count=row.count,
                           quality=item.quality, requested=original["name"],
                           requestedQty=original["ordered"] + original["unit"],
                           suppliedQty=original["qty"] + original["unit"],
                           price=number(row.price), amount=number(row.price * row.count)))
-    return json.dumps(dict(signature=signature(store, lines), packs=packs, doc=doc, reviewNote=review_note),
+    return json.dumps(dict(signature=signature(store, lines), packs=packs, doc=doc, reviewNote=review_note,
+                           original=lines),
                       ensure_ascii=False)
 
 
@@ -90,8 +94,24 @@ def publish(db, source, store, order, payload):
                VALUES(?,?,?,?,?,?)""",
             (source, order, clean(store["app"]), secrets.token_urlsafe(24), payload, stamp()),
         ).rowcount
-        require(added == 1, "该门店仍有购物车等待人工付款，已停止")
+        require(added == 1, "该门店仍有订单等待人工付款，已停止")
         db.execute("DELETE FROM cart_builds WHERE source=?", (source,))
+
+
+def publish_demand(db, source, store, order, lines):
+    """只保存原单，不生成购物车商品、数量或金额。沿用同店待付与发货保护。"""
+    from .agent.schemas import Phase, encode
+    payload = encode(dict(signature=signature(store,lines), original=lines, packs=[],
+                          doc=dict(order=order, day=lines[0]["order_date"][:10],
+                                   basis="demand", paid=False, total=None)))
+    with db:
+        require(not building_order(db,store["app"]), "该门店有未核实的加购进度，请先核对原单")
+        require(checkpoint.task(db,source)["phase"] == Phase.QUEUED,
+                "原单已有采购进度，请先核实，未覆盖原单")
+        checkpoint.transition(db,source,Phase.PAYMENT,"已读取采购需求，等待人工采购及付款")
+        db.execute("UPDATE agent_items SET phase=?,updated=? WHERE source=?", (Phase.PAYMENT,stamp(),source))
+        checkpoint.event(db,source,"读取采购需求",dict(count=len(lines),auto_purchase=False))
+        publish(db,source,store,order,payload)
 
 
 def load_document(db, source, store, order, day, lines):
@@ -99,11 +119,11 @@ def load_document(db, source, store, order, day, lines):
         "SELECT payload FROM manual_carts WHERE source=? AND store=? AND order_id=?",
         (source, clean(store["app"]), order),
     ).fetchone()
-    require(row, "未找到本单已核验的购物车快照，请人工核对")
+    require(row, "未找到本单的付款前记录，请人工核对")
     saved = json.loads(row[0])
     doc = saved["doc"]
     require(saved["signature"] == signature(store, lines) and doc["day"] == day
-            and doc["order"] == order and doc["paid"] is False and doc["basis"] == "cart",
+            and doc["order"] == order and doc["paid"] is False and doc["basis"] in ("cart","demand"),
             "原单、日期或门店与快照不一致，已阻止回填")
     return doc
 
@@ -115,8 +135,33 @@ class ManualCarts:
         self.path = root / "local.sqlite3"
         with closing(sqlite3.connect(self.path)) as db:
             initialize(db)
+            checkpoint.initialize(db)
+            self._recover_legacy(db)
+            from .agent.trace import Trace
+            Trace(root,db,"").prune()
+
+    @staticmethod
+    def _recover_legacy(db):
+        # 升级前已声明付款、尚未发货的订单需重读成交记录，保留原声明时间和同店保护。
+        from .agent.recordbook import declare
+        from .agent.schemas import Phase
+        rows=db.execute("""SELECT m.source,m.order_id,m.ticket,m.confirmed,m.store
+            FROM manual_carts m JOIN purchase_runs p ON m.source=p.source
+            WHERE m.confirmed IS NOT NULL AND p.stage='cart_ready'""").fetchall()
+        for source,order,ticket,declared,store in rows:
+            if pending_order(db,store) or checkpoint.task(db,source):
+                continue
+            with db:
+                db.execute("UPDATE manual_carts SET confirmed=NULL WHERE source=?", (source,))
+            declare(db,order,ticket)
+            with db:
+                db.execute("UPDATE agent_tasks SET declared=? WHERE source=?", (declared,source))
+                db.execute("""UPDATE agent_events SET data=json_set(data,'$.at',?)
+                    WHERE source=? AND event='人工付款声明'""",(declared,source))
+                checkpoint.transition(db,source,Phase.PAUSE,"已保留旧版付款声明，请重新读取实际购买记录")
 
     def pending(self):
+        from .agent.settlement import panel
         with closing(sqlite3.connect(self.path)) as db:
             rows = db.execute("""SELECT m.order_id,m.store,m.ticket,m.payload,m.created,p.stage
                                  FROM manual_carts m LEFT JOIN purchase_runs p ON m.source=p.source
@@ -124,32 +169,39 @@ class ManualCarts:
             result = []
             for order, store, ticket, payload, created, stage in rows:
                 saved = json.loads(payload)
+                source = checkpoint.order_source(order)
+                t = checkpoint.task(db, source) or {}
+                manual = saved["doc"].get("basis") == "demand"
                 result.append(dict(order=order, store=store, ticket=ticket, created=created,
+                                   canWithdraw=stage=="cart_ready" and not t.get("declared") and not saved.get("legacy"),
+                                   demandOnly=manual, demand=saved["original"] if manual else [],
+                                   engine=checkpoint.bound_engine(db, source, "program"),
                                    legacy=saved.get("legacy", False) or stage == "cart_shipped",
                                    packs=saved["packs"], total=saved["doc"]["total"],
-                                   reviewNote=saved.get("reviewNote", "")))
+                                   phase=t.get("phase", "等待人工付款"), message=t.get("message", ""),
+                                   reviews=list(saved.get("reviews", {}).values()), takeover=bool(t.get("takeover")),
+                                   differences=saved.get("differences", {}), checkedExtra=saved.get("checkedExtra", False),
+                                   reviewNote=saved.get("reviewNote", ""), **panel(db, t, saved, stage)))
             return result
 
     def confirm(self, order, ticket):
-        if not isinstance(order, str) or not isinstance(ticket, str):
-            raise ValueError("请核对待付款订单")
-        with closing(sqlite3.connect(self.path)) as db, db:
-            row = db.execute(
-                """UPDATE manual_carts SET confirmed=?
-                   WHERE order_id=? AND ticket=? AND confirmed IS NULL RETURNING source,payload""",
-                (stamp(), order, ticket),
-            ).fetchone()
-            if not row:
-                raise ValueError("该订单已确认或页面已过期，请刷新核对")
-            source, payload = row
-            stage = db.execute("SELECT stage FROM purchase_runs WHERE source=?", (source,)).fetchone()
-            if stage and stage[0] == "cart_shipped":
-                saved = dict(json.loads(payload), legacy=True)
-                db.execute("UPDATE manual_carts SET payload=? WHERE source=?",
-                           (json.dumps(saved, ensure_ascii=False), source))
-            return stage is not None and stage[0] == "cart_ready"
+        from .agent.recordbook import declare
+        with closing(sqlite3.connect(self.path)) as db:
+            try:
+                return declare(db,order,ticket)
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from exc
 
     def annotate(self, records):
+        cancelled = [r for r in records["current"] + records["records"] if r["state"] == "withdrawn"]
+        if cancelled:
+            with closing(sqlite3.connect(self.path)) as db:
+                for r in cancelled:
+                    found = db.execute("""SELECT archive,day,active FROM withdrawn_purchases
+                        WHERE order_id=? AND activity_id=? ORDER BY rowid DESC LIMIT 1""",
+                        (r["order_id"],r["id"])).fetchone()
+                    if found:
+                        r.update(archive=found[0], retry=bool(found[2]) and found[1]==stamp()[:10])
         rows = [r for r in records["current"] + records["records"] if r["state"] == "cart_shipped"]
         if rows:
             with closing(sqlite3.connect(self.path)) as db:

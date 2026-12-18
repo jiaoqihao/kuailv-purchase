@@ -8,6 +8,10 @@ from threading import Barrier
 import unittest
 
 from purchase.cart import CartTask, reconcile
+from purchase.ledger import Ledger
+from purchase.packing import Product, Pack, Bundle
+from purchase.device import Review
+from decimal import Decimal
 
 
 class CartTests(unittest.TestCase):
@@ -28,6 +32,35 @@ class CartTests(unittest.TestCase):
         self.check(self.task, 3, "done", 3)
         self.check(self.task, 3, "done", 3)
         self.check(self.task, 0, "review")
+
+    def test_batch_partial_or_unknown_never_replays_and_full_cart_recovers(self):
+        ledger = Ledger(self.db)
+        item = Product("测试", "商户", "1斤", Decimal(1), "斤", Decimal(2))
+        bundle = Bundle((Pack(item, 3),))
+        ledger.reserve("item", "request", bundle, item.sku, {}, None, count=3)
+        for quantity in (0, 1, 2, 4):
+            with self.assertRaises(Review):
+                ledger.verify("item", "request", {item.sku: quantity})
+            self.assertTrue(ledger.get("item").pending)
+            with self.assertRaises(Review):
+                ledger.reserve("item", "request", bundle, item.sku, {item.sku: quantity}, ledger.get("item"), count=1)
+        state = ledger.verify("item", "request", {item.sku: 3})
+        self.assertTrue(state.done)
+        self.assertFalse(state.pending)
+
+    def test_batch_intent_survives_restart_and_partial_cart_stays_blocked(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "batch.sqlite3"
+            item = Product("测试", "商户", "1斤", Decimal(1), "斤", Decimal(2))
+            bundle = Bundle((Pack(item, 3),))
+            with closing(sqlite3.connect(path)) as db:
+                Ledger(db).reserve("item", "request", bundle, item.sku, {}, None, count=3)
+            with closing(sqlite3.connect(path)) as db:
+                ledger = Ledger(db)
+                with self.assertRaises(Review):
+                    ledger.verify("item", "request", {item.sku: 2})
+                self.assertTrue(ledger.get("item").pending)
+                self.assertTrue(ledger.verify("item", "request", {item.sku: 3}).done)
 
     def test_preexisting_even_if_count_matches_or_cart_is_later_cleared(self):
         for initial in (1, 3, 5):

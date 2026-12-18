@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from . import cancellation
+
 from dataclasses import dataclass, replace
 import re
 from typing import Callable
 
 from .android import PACKAGE, Node
-from .cards import CardLocation, _is_title, locate_cards, monthly_sales
+from .availability import row_limit
+from .cards import CardLocation, _is_title, locate_cards, monthly_sales, title_index
 from .cart_screen import CartView, is_cart, read_full_cart
 from .device import Device, Frame, Point, Review
 from .packing import Product, clean, matches, matches_quality
@@ -134,10 +137,55 @@ def _empty_results(frame: Frame) -> bool:
     ) for n in frame.nodes)
 
 
+def failed_search(frame: Frame):
+    """仅识别带关键词、顶栏返回和清除图标的商品搜索失败页。"""
+    nodes = frame.nodes
+    if frame.page.package != PACKAGE or frame.page.sensitive or len(nodes) < 5:
+        return None
+    back, field, clear, error, reload_button = nodes[:5]
+    if (back.text != "\ue005" or clear.text != "\ue000" or not _searchable(field.text)
+            or not re.fullmatch(r"服务器开小差了[,，]请稍后重试[。！!]?", error.text)
+            or reload_button.text != "重新加载" or not field.enabled or not reload_button.enabled):
+        return None
+    w,h = frame.width,frame.height
+    if not (0 < back.center[0] < .1*w < field.center[0] < clear.center[0] < w
+            and back.bounds[2] <= field.bounds[0] and field.bounds[2] <= clear.bounds[0]+3
+            and 0 < field.center[1] < .1*h and
+            all(abs(n.center[1]-field.center[1]) < .02*h for n in (back,clear))
+            and .25*h < error.center[1] < reload_button.center[1] < .85*h
+            and all(.27*w < n.center[0] < .73*w for n in (error,reload_button))
+            and frame.contains(reload_button.center)):
+        return None
+    stop = next((i for i,n in enumerate(nodes) if n.text=="首页" and n.center[1]<.18*h),len(nodes))
+    if any(n.text!="\ue012" and not n.text.isdigit() or n.center[1]<.8*h for n in nodes[5:stop]):
+        return None
+    if any(re.search("支付|结算|下单|收银|确认|退款|删除|重新登录|安全验证|更换门店",n.text)
+           for n in nodes[:stop]):
+        return None
+    return field,reload_button
+
+
 def active_layer(frame: Frame) -> Frame:
     """弹层下方的首页和搜索结果可能仍在 XML 中，不能点击这些背景控件。"""
     nodes = frame.nodes
     labels = [n.text for n in nodes]
+    if failed_search(frame):
+        stop = next((i for i,n in enumerate(nodes) if n.text=="首页" and n.center[1]<.18*frame.height),
+                    len(nodes))
+        visible=nodes[:stop]
+        return replace(frame,page=replace(frame.page,nodes=visible,texts=tuple(n.text for n in visible)))
+    # 从搜索编辑框、商品详情或无结果页打开的购物车也可能保留后台页面的全部节点。
+    heads = [i for i in range(len(nodes)-4)
+             if labels[i:i+2] == ["\ue005","\ue058"] and labels[i+3]=="\ue059"
+             and labels[i+4] in {"管理","退出管理"} and nodes[i].center[0]<.12*frame.width
+             and max(n.center[1] for n in nodes[i:i+5])<.16*frame.height]
+    if len(heads)==1 and all(n.text not in {"综合排序","选择收货地址","加入购物车"}
+                             for n in nodes[heads[0]+5:]):
+        start=heads[0]
+        end=next((i for i in range(start+5,len(nodes)) if labels[i]=="首页" and
+                  nodes[i].center[1]<frame.height*.18),len(nodes))
+        visible=nodes[start:end]
+        return replace(frame,page=replace(frame.page,nodes=visible,texts=tuple(n.text for n in visible)))
     editors = [n for n in _search_inputs(frame) if n.focused]
     if len(editors) == 1:
         editor = editors[0]
@@ -159,6 +207,14 @@ def active_layer(frame: Frame) -> Frame:
             )
         return frame
     order = labels.index("综合排序")
+    # 从搜索结果进入的详情层会保留整个搜索列表。底部“购物车”文字和图标是同一入口。
+    heads = [i for i, n in enumerate(nodes) if i > order and n.text == "\ue005"
+             and n.center[0] < .12 * frame.width and n.center[1] < .12 * frame.height]
+    if len(heads) == 1 and {"加入收藏", "购物车", "加入购物车"} <= set(labels[heads[0]:]):
+        end = next((i for i in range(heads[0], len(nodes))
+                    if nodes[i].text == "首页" and nodes[i].center[1] < frame.height * .18), len(nodes))
+        visible = nodes[heads[0]:end]
+        return replace(frame, page=replace(frame.page, nodes=visible, texts=tuple(n.text for n in visible)))
     # 部分快驴版本把浮层插在搜索结果和首页之间，优先识别完整购物车标题栏。
     carts = [
         i
@@ -387,6 +443,8 @@ class MobileShop:
         cutoff = 0.9 if home else 0.55
         entries = [n for n in frame.nodes if n.text in {"购物车", "查看购物车", "\ue012"}
                    and n.center[1] > frame.height * cutoff]
+        if "加入收藏" in frame.page.texts and "加入购物车" in frame.page.texts:
+            entries = [n for n in entries if n.text == "购物车" and n.center[1] > .9 * frame.height]
         if not home and not entries and dismiss_search:
             editors = [n for n in frame.nodes if n.kind == "EditText" and n.focused and n.center[1] < .2 * frame.height]
             backs = [n for n in frame.nodes if n.text == "\ue005" and n.center[0] < .12 * frame.width
@@ -537,8 +595,10 @@ class MobileShop:
         if not self._verified or self._state(frame) in {"conflict", "selection"}:
             raise Review("当前门店与已核对的购物车不一致")
 
-    def _open_search(self, frame: Frame, *, retry=True) -> Frame:
+    def _open_search(self, frame: Frame, *, retry=True, allow_visible_query=False) -> Frame:
         self._check_context(frame)
+        if failed_search(frame):
+            return self._edit_failed_search(frame)
         if any(n.focused for n in _search_inputs(frame)):
             return frame
         if is_cart(frame):
@@ -566,6 +626,8 @@ class MobileShop:
             if is_cart(frame):
                 raise Review("无法从购物车返回快驴首页或搜索页")
         self._check_context(frame)
+        if failed_search(frame):
+            return self._edit_failed_search(frame)
         if _empty_results(frame) and self._last_search:
             field = _only([n for n in frame.nodes if clean(n.text) == clean(self._last_search)
                            and n.center[1] < .13 * frame.height], "无法定位上次搜索词")
@@ -594,7 +656,7 @@ class MobileShop:
                 and n.text[0] < "\ue000"
                 and n.text not in {"全部", "快递发货", "搜索"}
             ]
-            if self._last_search:
+            if self._last_search and not allow_visible_query:
                 head = [n for n in head if clean(n.text) == clean(self._last_search)]
             if len(head) == 1:
                 self._tap(frame, _only(head, "无法定位上一次搜索词"))
@@ -604,6 +666,9 @@ class MobileShop:
                 frame = self._read()
                 if _is_home(frame) or _search_inputs(frame):
                     return self._open_search(frame, retry=False)
+                if "综合排序" in frame.page.texts:
+                    # 返回后可能落到更早的一次结果页；只允许聚焦该页唯一可见的搜索词。
+                    return self._open_search(frame, retry=False, allow_visible_query=True)
                 raise Review("无法返回首页或重新展开搜索框")
             else:
                 raise Review("无法定位上一次搜索词")
@@ -626,6 +691,34 @@ class MobileShop:
                     return self._open_search(frame, retry=False)
         self._check_context(frame)
         return frame
+
+    def _edit_failed_search(self, frame):
+        """在上次搜索失败页重新编辑，绝不点后层首页。"""
+        target = failed_search(frame)
+        current = self._read()
+        self._check_context(current)
+        if not target or failed_search(current)!=target:
+            raise Review("快驴搜索失败页已变化，请重新观察")
+        self._tap(current,target[0])
+        for _ in range(3):
+            current = self._read()
+            self._check_context(current)
+            if _search_inputs(current):
+                return current
+            self.device.settle()
+        raise Review("快驴搜索服务异常，未能重新打开输入框")
+
+    def _reload_search(self, frame, query):
+        target = failed_search(frame)
+        if not target or clean(target[0].text)!=clean(query):
+            raise Review("故障页关键词不一致，停止重载")
+        self.device.settle()
+        current = self._read()
+        self._check_context(current)
+        if failed_search(current) != target:
+            raise Review("搜索失败页已更新，未点击旧按钮")
+        self._tap(current,target[1])
+        self.device.settle()
 
     def _ranked(self, frame, line, *, prefer_grade=True):
         """选择销量与等级，滚动收集不同卡片及包装。列表顶置商品未必按月售排列。"""
@@ -715,6 +808,7 @@ class MobileShop:
 
     def _bounded_candidates(self, frame, line, read):
         from .visual_cards import screen_text, visual_cards
+        from .badges import recent_badge
 
         found = {}
         opened = set()
@@ -733,6 +827,10 @@ class MobileShop:
             key = product.sku, product.sales
             if key in found and found[key].price != product.price:
                 raise Review("同款价格在翻页时变化")
+            if key in found and found[key].purchase_label=="最近买过" and not product.purchase_label:
+                product=replace(product,purchase_label="最近买过")
+            if key in found and found[key].stock_limit is not None and product.stock_limit is None:
+                product=replace(product,stock_limit=found[key].stock_limit)
             found[key] = product
 
         for _ in range(_MAX_RESULT_SCREENS + _RESULT_LIMIT):
@@ -763,18 +861,43 @@ class MobileShop:
                 spots = [spot for _, _, group in slots[:limit] for spot in group]
                 self._resolve_names(line, ((spot.name, spot.card.quality) for spot in spots))
                 named = {spot.title_index for spot in spots if spot.supplier}
+                image, labels = None, {}
                 for spot in spots:
                     if not self.same_product(line, spot.name, spot.card.quality):
                         continue
                     compare_only = spot.title_index not in named and frame.nodes[spot.end_index].text == "收起"
                     product = Product.from_card(spot, compare_only=compare_only, allow_multi=self._best_effort)
                     if product:
+                        from .piece_counts import pack_labels
+                        product=replace(product,stock_limit=row_limit(frame,spot.spec_index),
+                            piece_labels=pack_labels(frame,spot.title_index,spot.spec_index))
+                        if not product.purchase_label:
+                            if image is None:
+                                try:
+                                    image = self.device.image()
+                                except (AttributeError, Review, OSError):
+                                    image = False
+                            if image and spot.title_index not in labels:
+                                title = frame.nodes[spot.title_index]
+                                labels[spot.title_index]=recent_badge(image,title.bounds[1])
+                            if labels.get(spot.title_index):
+                                product = replace(product,purchase_label=labels[spot.title_index])
                         remember(product)
                     control = frame.nodes[spot.spec_index]
                     key = clean(spot.name), spot.card.sales
                     if (native_control is None and key not in opened and spot.card.reason.startswith("请点选规格")
                             and header + 15 < control.center[1] < frame.height * .88):
                         native_control = key, control
+                    if native_control is None and key not in opened and self._best_effort:
+                        # 「全部规格」可能排在商家进店按钮后面，不能只依赖价格旁的「选规格」。
+                        stop=next((i for i,n in enumerate(frame.nodes) if i>spot.spec_index
+                                   and (_SALE_LABEL.fullmatch(n.text) or n.text=="收起")),len(frame.nodes))
+                        more=[n for n in frame.nodes[spot.spec_index+1:stop]
+                              if n.text in {"全部规格","更多规格","展开规格"} and n.enabled
+                              and control.center[1]<n.center[1]<frame.height*.88
+                              and header+15<n.center[1] and n.center[0]>frame.width*.63]
+                        if len(more)==1:
+                            native_control=key,more[0]
             else:
                 cards, sales = read_visual(frame)
                 by_row = {card.sale_y: card for card in cards}
@@ -820,10 +943,14 @@ class MobileShop:
     @staticmethod
     def _title_above_sale(frame, index):
         sales = frame.nodes[index]
+        near=[node for node in frame.nodes[max(0,index-12):index] if node.text.strip()]
+        pos=title_index([node.text.strip() for node in near],len(near))
+        if pos>=0 and _is_title(near[pos].text) and 0<sales.center[1]-near[pos].center[1]<frame.width*.27:
+            return near[pos].text
         titles = [node for node in frame.nodes[max(0, index - 7):index]
                   if 0 < sales.center[1] - node.center[1] < frame.width * .13
                   and abs(node.bounds[0] - sales.bounds[0]) < frame.width * .08
-                  and _is_title(node.text)]
+                  and _is_title(node.text) and node.text not in {"普通","优质","尖货"}]
         return titles[-1].text if titles else ""
 
     def _validate_results(self, frame, query):
@@ -876,8 +1003,15 @@ class MobileShop:
         else:
             raise Review("无法识别搜索按钮" if len(focused) == 1 else "输入的搜索词未能读回")
         self._last_search = query
+        reloads = 0
         for _ in range(8):
             frame = self._read()
+            if failed_search(frame):
+                if reloads >= 2:
+                    raise Review("快驴搜索服务仍不可用，已重载两次，保留已加商品")
+                self._reload_search(frame,query)
+                reloads += 1
+                continue
             if _empty_results(frame) and _query_visible(frame, query):
                 self._check_context(frame)
                 return []
@@ -961,8 +1095,8 @@ class MobileShop:
                 return selection
         raise Review("商品缺货、重名或已移出可见区域，请重新预览")
 
-    def add_one(self, query: str, product: Product, reserve: Callable[[], None], *, expected_count=None) -> None:
-        """写入意图在最后一次读屏后提交。出现异常时调用方只做核对。"""
+    def locate_addition(self, query: str, product: Product, *, expected_count=None):
+        """只定位和二次核实，不执行加购。"""
         selection = None
         if self._ranked_query:
             for _ in range(_MAX_RESULT_SCREENS + 1):
@@ -990,6 +1124,20 @@ class MobileShop:
             raise Review("加号位置发生变化，请重新预览")
         if expected_count is not None and checked.quantity(self.device, point) != expected_count:
             raise Review("商品页当前份数已变化，未点击加购")
+        if expected_count is not None and isinstance(checked,Selection):
+            limit=row_limit(checked.frame,checked.location.spec_index)
+            if limit is not None and expected_count>=limit:
+                raise Review("本规格已达到当前可购上限，停止加购")
+        return point
+
+    def add_one(self, query: str, product: Product, reserve: Callable[[], None], *, expected_count=None) -> None:
+        """写入意图在最后一次读屏后提交。出现异常时调用方只做核对。"""
+        point=self.locate_addition(query,product,expected_count=expected_count)
+        callback = getattr(self, "on_verified_selection", None)
+        if callback:
+            callback(query, product)
+            # 截图期间可能刷新，写入前重新确认加号和数量。
+            point = self.locate_addition(query,product,expected_count=expected_count)
         reserve()
         if expected_count is None:
             self._verified = False
@@ -1005,3 +1153,43 @@ class MobileShop:
                     problem = str(exc)
                 self.device.settle()
             raise Review("加购后未能在商品页核对新增份数" + (f" · {problem}" if problem else ""))
+
+    def add_many(self, query: str, product: Product, reserve: Callable[[], None], *, expected_count: int, count: int) -> None:
+        """持久化整批意图后连点；每次仍核验页面与加号，最后统一核验数量。"""
+        if type(count) is not int or count < 1:
+            raise Review("批量加购份数无效")
+        point = self.locate_addition(query, product, expected_count=expected_count)
+        callback = getattr(self, "on_verified_selection", None)
+        if callback:
+            callback(query, product)
+            point = self.locate_addition(query, product, expected_count=expected_count)
+        selected = self._select(query, product)
+        if selected.plus(self.device) != point or not selected.frame.contains(point):
+            raise Review("批量加购前页面或加号发生变化")
+        if product.stock_limit is not None and expected_count + count > product.stock_limit:
+            raise Review("批量加购超过已核实的可购上限")
+        if isinstance(selected, Selection):
+            limit = row_limit(selected.frame, selected.location.spec_index)
+            if limit is not None and expected_count + count > limit:
+                raise Review("批量加购超过当前可购上限")
+        reserve()
+        for index in range(count):
+            cancellation.check()
+            if index:
+                current = self._select(query, product)
+                if current.plus(self.device) != point or not current.frame.contains(point):
+                    raise Review("批量加购期间页面或加号发生变化，请核对购物车")
+                if isinstance(current, Selection):
+                    limit = row_limit(current.frame, current.location.spec_index)
+                    if limit is not None and expected_count + count > limit:
+                        raise Review("批量加购期间库存变化，请核对购物车")
+            self.device.tap(point)
+        for _ in range(4):
+            try:
+                after = self._select(query, product)
+                if after.quantity(self.device, after.plus(self.device)) == expected_count + count:
+                    return
+            except Review:
+                pass
+            self.device.settle()
+        raise Review("批量加购后无法核对全部份数，请回读购物车")

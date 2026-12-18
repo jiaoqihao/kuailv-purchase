@@ -6,14 +6,18 @@ import json
 import os
 import re
 import secrets
+import socket
 import sys
 import webbrowser
+from contextlib import closing
 from dataclasses import asdict
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from purchase import android, advisor
+from purchase import android, advisor, cancellation
+from purchase.agent.checkpoint import Settings, order_source, task
+from purchase.agent.model import Config, Model, DEFAULT_BUYER_PROMPT, PROMPT_LIMIT, buyer_prompt
 from purchase.autocart import CartWorkflow
 from purchase.cards import read_cards
 from purchase.device import Review, UsbDevice
@@ -29,6 +33,18 @@ from purchase.history import History
 from purchase.snapshots import ManualCarts
 
 ROOT = Path(__file__).resolve().parent
+
+
+class WorkbenchServer(HTTPServer):
+    """避免 Windows 上新旧工作台同时绑定同一个端口。"""
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 DOWNLOADS = Path.home() / "Downloads"
 DATA = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "KuailvHelper"
 PATTERN = re.compile(r"餐企订单-(?:订货数据导出-)?\d{4}-\d{2}-\d{2}(?:-\d{6}(?:-\d+)?)?(?: ?\(\d+\))?\.(?:xlsx|zip)", re.I)
@@ -188,33 +204,157 @@ class Home:
         self.limit = limit
         self.history=History(DATA,mode=="rehearsal")
         self.carts = ManualCarts(DATA) if mode == "interactive" else None
+        self.settings = Settings(DATA) if self.carts else None
+        self.model_config = Config.local(self.settings.read("model", {})) if self.carts else None
         self.order_only=order_only
         def create_runner():
             selected = "direct" if mode == "interactive" else mode
             return Pipeline(DATA, DOWNLOADS, adb, mode=selected, limit=limit, order_only=order_only)
         self.scanner = Scanner(create_runner, payments=mode in ("production", "rehearsal"),
-                               interactive=mode=="interactive")
-        self.scanner.get_key=lambda:self.api_key
+                               interactive=mode=="interactive", settings=self.settings,
+                               get_key=lambda:self.api_key)
+        if self.settings:
+            self.scanner.get_config = lambda: self.model_config
 
     def html(self):
         init = json.dumps(dict(token=self.token, mode=self.mode, direct=self.mode=="interactive", dailySchedule=True, quantityRule=2, recordDelete=True, cartSnapshot=True, order=self.order_only, limit=str(self.limit or "")))
-        return (ROOT / "home.html").read_text("utf-8").replace("/*DATA*/null", init)
+        return ((ROOT / "home.html").read_text("utf-8").replace("/*DATA*/null", init)
+                .replace("/*PROCUREMENT*/", (ROOT / "procurement-ui.js").read_text("utf-8")))
 
     def dispatch(self, action, data):
         if not isinstance(data,dict):
             raise ValueError("参数格式有误")
+        if action == "buyer-prompt" and self.settings:
+            prompt = buyer_prompt(data.get("prompt"), self.model_config.key(self.api_key) or "")
+            self.settings.save("buyer_prompt", prompt)
+            return {"prompt": prompt}
+        if action == "auto-purchase" and self.settings:
+            self.scanner.set_auto_purchase(data.get("enabled"))
+            action = "status"
+        if action == "purchase-engine" and self.settings:
+            if "purchase_engine" in data:
+                self.scanner.set_engine(data["purchase_engine"])
+            action = "status"
+        if action == "model-config" and self.settings:
+            with self.scanner.lock:
+                if self.scanner.state["running"]:
+                    raise ValueError("采购任务正在执行，暂时无法修改模型配置")
+                values = data.get("values")
+                if not isinstance(values, dict) or set(values) - {
+                    "model", "timeout", "calls", "turns", "seconds", "stagnant",
+                    "searches", "retries", "supplements"
+                }:
+                    raise ValueError("模型供应商和接口地址请在本机配置文件中设置")
+                config = Config.local(values)
+                self.settings.save("model", values)
+                self.model_config = config
+            action = "status"
+        if action in {"purchase-trace","replay-screen"} and self.carts:
+            from purchase.agent.replay import view
+            return view(self.carts.path.parent,data.get("order"),
+                        data.get("observation") if action=="replay-screen" else None)
+        if action in {"review-line", "candidates"} and self.carts:
+            from purchase.agent.audit import candidates, decide
+            from purchase.agent.trace import Trace
+            source = order_source(data.get("order"))
+            code = data.get("code", "")
+            with closing(open_db(self.carts.path)) as db:
+                current = task(db, source)
+                if not current:
+                    raise ValueError("本单没有可复核的品项")
+                trace = Trace(self.carts.path.parent, db, source)
+                if action == "candidates":
+                    for line in current["original"]["lines"]:
+                        if line["item_code"] == code:
+                            return candidates(db, source, line, preview_trace=trace)
+                    raise ValueError("未找到该品项")
+                op = data.get("op")
+                model = (Model(self.model_config, self.model_config.key(self.api_key), db=db, source=source)
+                         if op == "reselect" and not current["declared"] else None)
+                decide(db, source, data.get("ticket"), op, code, data.get("candidate"),
+                       model=model, note=data.get("note", ""), trace=trace)
+            action = "status"
+        if action == "stop-purchase" and self.carts:
+            self.scanner.stop_purchase(data.get("token"))
+            action = "status"
+        if action == "withdraw-purchase" and self.carts:
+            with self.scanner.lock:
+                order = data.get("order")
+                control = self.scanner.control
+                if control and control.order == order:
+                    raise ValueError("采购正在收尾，请刷新后核对")
+                msg = cancellation.withdraw(self.carts.path.parent,order,ticket=data.get("ticket"))
+                if not self.scanner.state["running"]:
+                    self.scanner.state.update(result="withdrawn",stage=0)
+                self.scanner.report(None, f"{order} · {msg}")
+                self.scanner.lock.notify_all()
+            action = "status"
+        if action == "retry-purchase" and self.carts:
+            order,archive = data.get("order"),data.get("archive")
+            with closing(open_db(self.carts.path)) as db:
+                if not isinstance(order,str) or not archive or cancellation.blocked(db).get(order)!=archive:
+                    raise ValueError("撤销记录已过期，请刷新后核对")
+            if type(data.get("auto_purchase")) is not bool:
+                raise ValueError("请刷新后再重新采购")
+            with self.scanner.lock:
+                if data.get("engine") != self.scanner.state["purchase_engine"]:
+                    raise ValueError("采购模式已改变，请刷新后核对")
+                return self.scanner.start(expected_auto=data["auto_purchase"], retry=(order,archive))
         if action == "manual-paid" and self.carts:
             order = data.get("order")
+            with self.scanner.lock:
+                if self.scanner.control and self.scanner.control.order == order:
+                    raise ValueError("本单正在收尾，请稍后再确认付款")
             if self.carts.confirm(order, data.get("ticket")):
                 self.scanner.queue_writeback(order)
             else:
                 with self.scanner.lock:
                     self.scanner.lock.notify_all()
             action = "status"
+        if action in {"reread", "choose-receipts", "map-items", "approve-deal", "ship-deal",
+                      "query-shipment", "resume-deal"} and self.carts:
+            from purchase.agent.recordbook import authorize, begin_reread
+            from purchase.agent.reconciliation import edit, approve
+            from purchase.agent.schemas import Phase
+            from purchase.agent.settlement import request_shipping
+            order, ticket = data.get("order"), data.get("ticket")
+            version,digest = data.get("version"),data.get("digest")
+            queued = False
+            with closing(open_db(self.carts.path)) as db:
+                if action=="reread":
+                    begin_reread(db,order,ticket)
+                    queued=True
+                elif action=="choose-receipts":
+                    edit(db,order,ticket,refs=data.get("references"))
+                elif action=="map-items":
+                    edit(db,order,ticket,edits=data.get("edits"),version=version)
+                elif action=="approve-deal":
+                    approve(db,order,ticket,version,digest)
+                elif action=="ship-deal":
+                    request_shipping(db,order,ticket,version,digest)
+                    queued=True
+                elif action=="resume-deal":
+                    _,_,_,stage,_,_,_ = authorize(db,order,ticket,{Phase.WRITING})
+                    if stage!="cart_ready":
+                        raise ValueError("处理结果待核实，请只读查询商龙")
+                    queued=True
+                else:
+                    _,_,_,stage,_,_,_ = authorize(db,order,ticket,{Phase.UNKNOWN,Phase.WRITING})
+                    if stage not in {"cart_filling","paid"}:
+                        raise ValueError("该订单尚未向商龙发起发货")
+                    queued=True
+            if queued:
+                self.scanner.queue_writeback(order)
+            action = "status"
         if action == "status":
             status = dict(self.scanner.status(),configured=bool(self.api_key))
             if self.carts:
                 status["manualCarts"] = self.carts.pending()
+                status["buyerPrompt"] = self.settings.read("buyer_prompt", DEFAULT_BUYER_PROMPT)
+                status["promptDefault"] = DEFAULT_BUYER_PROMPT
+                status["promptLimit"] = PROMPT_LIMIT
+                status["modelConfig"] = self.model_config.public()
+                status["modelReady"] = bool(self.model_config.key(self.api_key))
             return status
         if action == "stores" and self.mode == "interactive":
             path = private_dir() / "addresses.json"
@@ -235,9 +375,10 @@ class Home:
             if not isinstance(key,str) or (key and not re.fullmatch(r"[A-Za-z0-9_.-]{12,200}",key)):
                 raise ValueError("API Key 格式不正确")
             if op=="test":
-                if not (key or self.api_key):
+                if not self.model_config.key(key or self.api_key):
                     raise ValueError("请先填写 API Key")
-                advisor.suggest(key or self.api_key,"大土豆（测试用）","大土豆")
+                model = Model(self.model_config, self.model_config.key(key or self.api_key))
+                tested = model.test()
             elif op in ("save","clear"):
                 with self.scanner.lock:
                     if self.scanner.state["running"] or self.scanner.state["scheduled"]:
@@ -247,9 +388,12 @@ class Home:
                     self.api_key=key if op=="save" else ""
             else:
                 raise ValueError("未知操作")
-            return dict(self.scanner.status(),configured=bool(self.api_key))
+            result = self.dispatch("status", {})
+            if op == "test":
+                result["modelTest"] = tested
+            return result
         if action == "start":
-            return self.scanner.start()
+            return self.scanner.start(expected_auto=data.get("auto_purchase"))
         if action == "delete-record":
             return self.history.delete(data.get("batch"), data.get("id"))
         if action == "records":
@@ -274,7 +418,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -314,7 +458,7 @@ def main():
     parser.add_argument("--phone", action="store_true", help="只读检查快驴控件和可识别商品")
     parser.add_argument("--demo", action="store_true", help="仅使用内存中的演练订单和模拟手机")
     parser.add_argument("--rehearsal", action="store_true", help="使用隔离网页、模拟手机和模拟余额演练全流程")
-    parser.add_argument("--interactive",action="store_true",help="人工确认付款后按已核验的购物车快照回填并发货")
+    parser.add_argument("--interactive",action="store_true",help="人工付款后读取快驴订单，按核实的成交明细回填并发货")
     parser.add_argument("--production", action="store_true", help="正式下单、余额支付和发货，必须指定单笔限额")
     parser.add_argument("--order-only",help="只允许指定订单号进入正式流程")
     parser.add_argument("--max-total", type=Decimal, help="正式模式单笔实付上限（元，含运费）")
@@ -336,7 +480,7 @@ def main():
         return
     if not (args.demo or args.review or args.file or args.html):
         mode = "rehearsal" if args.rehearsal else "production" if args.production else "interactive" if args.interactive else "cart"
-        with HTTPServer(("127.0.0.1", args.port), Handler) as http:
+        with WorkbenchServer(("127.0.0.1", args.port), Handler) as http:
             http.desk = Home(mode, args.adb, args.max_total,args.order_only)
             try:
                 serve(http,args.no_browser)
@@ -363,7 +507,7 @@ def main():
     else:
         DATA.mkdir(parents=True, exist_ok=True)
         db = open_db(DATA / "local.sqlite3")
-    with HTTPServer(("127.0.0.1", args.port), Handler) as http:
+    with WorkbenchServer(("127.0.0.1", args.port), Handler) as http:
         http.desk = Desk(db, source, args.adb, demo_only=args.demo)
         try:
             serve(http,args.no_browser)

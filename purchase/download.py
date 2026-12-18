@@ -83,12 +83,27 @@ class DownloadSession:
     def ship(self, document):
         if self.mode == "cart":
             raise ValueError("加购模式不允许同意或发货")
-        if self.mode=="direct" and (document.get("paid") is not False or document.get("basis")!="cart"):
-            raise ValueError("直接回填仅接受已核对的购物车数据")
+        if (document.get("paid") is not True or not document.get("receipt")
+                or document.get("basis")!="receipt" or not document.get("references")
+                or not document.get("digest")):
+            raise ValueError("仅接受已核实的快驴订单成交凭据")
         with tempfile.TemporaryDirectory() as temp:
             self._request(Path(temp), document["day"], document)
 
-    def _request(self, directory, day, shipment=None):
+    def status(self, document):
+        if self.mode not in {"direct","production"} or document.get("basis")!="receipt":
+            raise ValueError("查询需要已核实的订单号和成交依据")
+        with tempfile.TemporaryDirectory() as temp:
+            self._request(Path(temp), document["day"], query=document)
+            path=Path(temp)/"status.json"
+            if not path.is_file():
+                raise ValueError("未收到商龙状态，禁止重发")
+            result=json.loads(path.read_text("utf-8"))
+            if result.get("order")!=document["order"] or result.get("day")!=document["day"]:
+                raise ValueError("商龙查询单号或日期不符")
+            return result["state"]
+
+    def _request(self, directory, day, shipment=None, query=None):
         if self.process is None or self.process.poll() is not None:
             self.close()
             if shipment:
@@ -105,7 +120,7 @@ class DownloadSession:
         deadline = Timer(600, proc.kill)
         deadline.start()
         try:
-            request = json.dumps({"day": day, "dir": str(directory), "shipment": shipment})
+            request = json.dumps({"day": day, "dir": str(directory), "shipment": shipment, "query": query})
             proc.stdin.write((request + "\n").encode("ascii"))
             proc.stdin.flush()
             result = proc.stdout.readline()
@@ -210,6 +225,14 @@ def _publish(folder: Path, stamp: str, files: dict[str, bytes], manifest: bytes)
 def fetch_today(folder: Path, login: bytes = b"", *, session: DownloadSession | None = None) -> Path:
     """只接受本次运行在 UTC+8 当天生成并逐页验收通过的文件。"""
     day = datetime.now(_ZONE).date().isoformat()
+    return fetch_day(folder,day,login,session=session,current=True)
+
+
+def fetch_day(folder,day,login=b"",*,session=None,current=False):
+    """回填复查原单按订货日导出。普通扫描仍强制使用今天。"""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d",day) or not current and (
+            datetime.fromisoformat(day).date()>datetime.now(_ZONE).date()):
+        raise ValueError("商龙原订单日期无效")
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         if session is None:
@@ -226,9 +249,9 @@ def fetch_today(folder: Path, login: bytes = b"", *, session: DownloadSession | 
             raise ValueError("未收到完整的下载清单和分页文件，请重新下载") from None
         _verify_pages(day, pages, files.__getitem__)
         now = datetime.now(_ZONE)
-        if now.date().isoformat() != day:
+        if current and now.date().isoformat() != day:
             raise ValueError("下载期间已跨日，请重新下载今天的订单")
         try:
-            return _publish(Path(folder), now.strftime("%Y-%m-%d-%H%M%S"), files, manifest)
+            return _publish(Path(folder), day+now.strftime("-%H%M%S"), files, manifest)
         except OSError:
             raise ValueError("订单已核对，但保存失败，请检查目标文件夹权限和磁盘空间") from None

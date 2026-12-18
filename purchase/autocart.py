@@ -18,6 +18,7 @@ from .cards import Card, CardLocation, pack_measurement
 from .cart_screen import CartRow, CartView
 from .device import Device, Review
 from .ledger import Ledger, Progress, request_hash, source_key
+from . import cancellation
 from .mobile import MobileShop
 from .packing import Bundle, Pack, Product, automatic_choice, choices, clean, exact_name, matches_pack, suggestion
 from .plan import CATEGORIES, configured_store, fingerprint, local_stores, number
@@ -134,6 +135,8 @@ class CartWorkflow:
         self.order_ref = None
         self.order_keys = ()
         self.match_names = None
+        self.retention = None
+        self.batch_enabled = False
 
     def shop_for(self, device, store):
         if self.order_shop and self.order_shop.device is device and self.order_shop.store == store:
@@ -156,6 +159,7 @@ class CartWorkflow:
         self.order_shop = None
         self.order_ref = None
         self.order_keys = ()
+        self.retention = None
 
     def _validate(self, plan: dict, store: dict, line: dict) -> str:
         if not store["app"].strip():
@@ -179,14 +183,18 @@ class CartWorkflow:
             raise Review("该商品在当前门店有多行记录，请先核对合并数量")
         return key
 
-    def prepare_order(self, plan, store, lines, *, protect_phone=False, order_ref=None):
+    def prepare_order(self, plan, store, lines, *, protect_phone=False, order_ref=None, retention=None):
         with self._lock():
             keys = tuple(self._validate(plan, store, line) for line in lines)
             self.order_cart = None
             self.order_ref = order_ref
+            self.retention = retention
             self.order_keys = keys
             self.order_shop = MobileShop(self.connect(), store["app"], match_names=self.match_names)
             self.order_shop.evidence = self.ledger.evidence(keys)
+            if self.retention is not None:
+                self.order_cart = self.retention.open(self,lines)
+                return "已逐项核对原车以及本次加购进度，保留既有商品"
             if any(self.ledger.get(key) for key in keys):
                 if order_ref:
                     with self.ledger.db:
@@ -313,6 +321,9 @@ class CartWorkflow:
         def claim():
             if self.order_ref:
                 snapshots.claim_build(self.ledger.db, shop.store, *self.order_ref)
+            if self.retention is not None:
+                for index in range(batch_count):
+                    self.retention.intent(key,line,product,option,query,count + index)
 
         for pack in option.packs:
             product = pack.product
@@ -322,30 +333,88 @@ class CartWorkflow:
                 if product not in shop.search(query, line=search_line, prefer_grade=prefer_grade):
                     raise Review("重新定位时已核价的商品或规格发生变化")
             while counts.get(product.sku, 0) < pack.count:
+                cancellation.check()
                 count = counts.get(product.sku, 0)
+                batch_count = min(10, pack.count - count) if self.batch_enabled else 1
 
                 def reserve():
-                    self.ledger.reserve(key, request, option, product.sku, counts, state, before=claim)
+                    cancellation.check()
+                    self.ledger.reserve(key, request, option, product.sku, counts, state, before=claim,
+                                        count=batch_count)
                     shop.evidence.update(self.ledger.evidence([key]))
 
                 try:
-                    shop.add_one(query, product, reserve, expected_count=count)
-                    counts[product.sku] = count + 1
+                    if self.order_ref and not counts.get(product.sku, 0):
+                        shop.on_verified_selection = lambda term, selected: self._capture_selected(
+                            shop, line, term, selected)
+                    if batch_count == 1:
+                        shop.add_one(query, product, reserve, expected_count=count)
+                    else:
+                        shop.add_many(query, product, reserve, expected_count=count, count=batch_count)
+                    counts[product.sku] = count + batch_count
                     state = self.ledger.verify(key, request, counts)
-                except RuntimeError:
+                except Exception:
                     saved = self.ledger.get(key)
                     if saved and saved.pending:
                         self.order_cart = None
                     raise
-                rows[product.sku] = CartRow(product.name, product.supplier, product.spec, count + 1, product.price)
+                finally:
+                    shop.on_verified_selection = None
+                rows[product.sku] = CartRow(product.name, product.supplier, product.spec, count + batch_count, product.price)
                 self.order_cart = CartView(shop.store, tuple(rows.values()))
-                report(4, f"{line['name']} · {product.spec} 已加 {count + 1}/{pack.count} 份")
+                report(4, f"{line['name']} · {product.spec} 已加 {count + batch_count}/{pack.count} 份")
         return option
+
+    def _capture_selected(self, shop, line, query, product):
+        """只保存已定位的实际商品截图；找不到唯一商品图则保留未取到标记。"""
+        from types import SimpleNamespace
+        from .agent.observation import capture, controls
+        from .agent.photos import describe
+        from .agent.trace import Trace
+        from .agent.checkpoint import event
+        source, _ = self.order_ref
+        try:
+            frame, image = capture(shop.device)
+            shop._validate_results(frame, query)
+            titles = [n for n in frame.nodes if clean(n.text) == clean(product.name)]
+            trace = Trace(self.lock_path.parent, self.ledger.db, source)
+            obs, _ = trace.observe(line["item_code"], image, {"kind": "程序选品截图",
+                "title": product.name, "spec": product.spec, "price": str(product.price),
+                "width": frame.width, "height": frame.height, "nodes": controls(frame)})
+            photo = {}
+            if not titles and "综合排序" in frame.page.texts:
+                from .visual_cards import region_text, visual_cards
+                header = "筛选" if "筛选" in frame.page.texts else "价格"
+                tops = [n.bounds[3] for n in frame.nodes if n.text == header]
+                if len(tops) == 1:
+                    words = region_text(image, (int(frame.width * .31), tops[0] + 12,
+                                                frame.width, frame.height - 80))
+                    cards = [card for card in visual_cards(words, frame.width, allow_ungraded=True)
+                             if any(p.sku == product.sku and p.price == product.price and p.sales == product.sales
+                                    for p in card.products)]
+                    if len(cards) == 1:
+                        hits = [(x, y) for x, y, text in words if clean(text) == clean(cards[0].title)]
+                        if len(hits) == 1:
+                            x, y = hits[0]
+                            titles = [SimpleNamespace(bounds=(x, y, x + 1, y + 1))]
+            if len(titles) == 1:
+                seen = SimpleNamespace(frame=frame, image=image, id=obs,
+                                       view={"cards": [{"title": product.name}]})
+                photo = describe(seen, titles[0])
+            with self.ledger.db:
+                event(self.ledger.db, source, "程序选品截图", {"observation": obs, "photo": photo,
+                    "title": product.name, "spec": product.spec, "price": str(product.price)},
+                    line["item_code"])
+        except (Review, ValueError, RuntimeError, OSError, AttributeError):
+            # 缺少图片不得伪造或阻止已核实的购物车操作。
+            return
 
     def finish_order(self):
         with self._lock():
             if self.order_shop is None or self.order_cart is None:
                 raise Review("本单有未核实的加购结果，无法生成购物车快照")
+            if self.retention is not None:
+                return self.retention.finish(self)
             cart = self.order_shop.cart({row.supplier for row in self.order_cart.rows})
             if cart.quantities != self.order_cart.quantities:
                 raise Review("购物车最终数量与已确认加购不一致")

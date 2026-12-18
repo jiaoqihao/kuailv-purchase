@@ -11,10 +11,10 @@ function iso(value){
   const m=/^(\d{4})\s*[-年/]\s*(\d{1,2})\s*[-月/]\s*(\d{1,2})\s*日?(?:\s+\d\d:\d\d(?::\d\d)?)?$/.exec(value.trim());
   return m ? m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0') : '';
 }
-async function filters(page,day,edit=false){
+async function filters(page,day,edit=false,state='未处理'){
   pageIsOrders(page);
   const select=page.locator('input.el-input__inner[placeholder="请选择"]:visible');
-  for(const [i,value] of ['未处理','订货日期'].entries()){
+  for(const [i,value] of [state,'订货日期'].entries()){
     const field=select.nth(i);
     if(edit && await field.inputValue()!==value){
       await field.click();
@@ -32,14 +32,24 @@ async function filters(page,day,edit=false){
     await start.click();
     const panel=page.locator('.el-date-range-picker:visible');
     const left=panel.locator('.el-date-range-picker__content.is-left');
-    const title=(await left.locator('.el-date-range-picker__header').innerText()).replace(/\s/g,'');
     const [year,month,number]=day.split('-').map(Number);
-    check(new RegExp('^'+year+'年0?'+month+'月$').test(title),'日历月份与今天不一致，未选取其他月份');
+    const header=left.locator('.el-date-range-picker__header');
+    for(let i=0;i<=36;i++){
+      const title=(await header.innerText()).replace(/\s/g,'');
+      const shown=/^(\d{4})年0?(\d{1,2})月$/.exec(title);
+      check(shown,'无法确认商龙日历月份');
+      const diff=(year-Number(shown[1]))*12+month-Number(shown[2]);
+      if(!diff)break;
+      check(i<36 && Math.abs(diff)<=36,'无法定位原订货月份');
+      const control=header.locator(diff<0?'.el-icon-arrow-left':'.el-icon-arrow-right');
+      check(await control.count()===1,'无法确认切换日历月份的控件');
+      await control.click();
+    }
     const cell=left.locator('td.available:not(.prev-month):not(.next-month):not(.disabled)').filter({hasText:new RegExp('^\\s*'+number+'\\s*$')});
     await cell.click();await cell.click();
     await panel.waitFor({state:'hidden'});
   }
-  check(iso(await start.inputValue())===day && iso(await end.inputValue())===day,'网页日期未锁定为今天，已取消导出');
+  check(iso(await start.inputValue())===day && iso(await end.inputValue())===day,'网页日期未锁定为原订货日，已取消导出');
 }
 function parseGrid({headers,rows,total,current},day,number){
   const fields=['订单单号','订货日期','订单状态'].map(label=>{
@@ -180,4 +190,4 @@ async function download(page,day,directory,setStage=()=>{}){
   check(seen.size===expected,'订单导出未完成');
   await fs.writeFile(path.join(directory,'manifest.json'),JSON.stringify({day,pages}),{flag:'wx'});
 }
-module.exports={download,iso,parseGrid};
+module.exports={download,iso,parseGrid,filters};

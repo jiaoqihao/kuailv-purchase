@@ -5,6 +5,8 @@ SetCompressorDictSize 16
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
+Var VerifyOnly
 !define PRODUCT "快驴采购助手"
 !define EXE "KuailvHelper.exe"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\KuailvHelper"
@@ -22,7 +24,12 @@ VIAddVersionKey /LANG=2052 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "内部使用"
 !define MUI_WELCOMEPAGE_TITLE "安装快驴采购助手"
-!define MUI_WELCOMEPAGE_TEXT "将为当前 Windows 用户安装采购助手，并创建桌面和开始菜单快捷方式。$\r$\n$\r$\n本安装包包含商龙登录信息和门店地址，仅限授权人员使用。请勿对外分发。$\r$\n$\r$\n运行时需要 Edge 或 Chrome 浏览器。使用手机加购前，请连接已授权 USB 调试的安卓手机并打开快驴购物车。"
+!ifdef TRANSFER
+  !define PRIVACY "此内部版本包含商龙登录信息和门店地址，仅供授权人员使用。"
+!else
+  !define PRIVACY "此内部版本包含门店信息，会沿用当前用户已有登录配置。请勿对外分发。"
+!endif
+!define MUI_WELCOMEPAGE_TEXT "为当前用户安装双模式采购助手，并创建桌面和开始菜单快捷方式。$\r$\n$\r$\n${PRIVACY}$\r$\n$\r$\n需要 Edge 或 Chrome。请在手机完成付款后读取实际订单详情。核对并确认成交金额、差异及商品分配后，才能回填发货。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
@@ -50,6 +57,18 @@ Function .onInit
     MessageBox MB_ICONSTOP|MB_OK "本安装程序需要 64 位 Windows。" /SD IDOK
     Abort
   ${EndIf}
+  StrCpy $VerifyOnly 0
+  ReadEnvStr $R2 "KUAILV_VERIFY_INSTALLER"
+  StrCmp $R2 "1" verify
+  IfSilent 0 regular
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/VERIFYONLY" $R1
+  IfErrors regular
+  verify:
+  StrCpy $VerifyOnly 1
+  Return
+  regular:
   !insertmacro checkIdle
 FunctionEnd
 
@@ -58,8 +77,23 @@ Function un.onInit
 FunctionEnd
 
 Section "安装"
+  ${If} $VerifyOnly == 1
+    InitPluginsDir
+    StrCpy $INSTDIR "$PLUGINSDIR\SelfTest"
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File /r "${APP}\*.*"
+  ${If} $VerifyOnly == 1
+    nsExec::ExecToStack /TIMEOUT=180000 '"$INSTDIR\${EXE}" --self-test'
+    Pop $0
+    Pop $1
+    SetOutPath "$TEMP"
+    SetErrorLevel 9
+    StrCmp $0 0 0 +2
+    SetErrorLevel 0
+    Quit
+  ${EndIf}
+  !ifdef TRANSFER
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
   File "${TRANSFER}\login.key"
@@ -76,6 +110,7 @@ Section "安装"
   MessageBox MB_OK|MB_ICONEXCLAMATION "商龙自动登录配置未能写入。请检查现有账户是否不同或 Windows 加密服务是否可用。" /SD IDOK
   SetErrorLevel 3
   loginOK:
+  !endif
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\${PRODUCT}"

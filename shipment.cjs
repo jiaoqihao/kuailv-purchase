@@ -1,16 +1,17 @@
 'use strict';
 // 只由下载器私有管道调用。回填的数量、金额来自已核验的逐行支付凭据。
 const {assertSite,check,ordersUrl,Notice}=require('./edi.cjs');
-const {iso}=require('./extract.cjs');
+const {iso,filters}=require('./extract.cjs');
 
 function detail(page){
   assertSite(page.url());
   check(/^#\/main\/restaurantOrdersDetails\?id=[^&]+/.test(new URL(page.url()).hash),
     '未进入餐企订单详情，已停止回填');
 }
-async function findOrder(page,doc){
+async function findOrder(page,doc,query=false){
   assertSite(page.url());
   check(new URL(page.url()).hash.split('?')[0]===new URL(ordersUrl).hash,'当前不在餐企订单页');
+  await filters(page,doc.day,true,query?'全部':'未处理');
   const field=page.getByPlaceholder('请输入订单编号',{exact:true});
   await field.fill(doc.order);
   await page.getByText('查询',{exact:true}).click();
@@ -20,11 +21,13 @@ async function findOrder(page,doc){
   check(await row.count()===1 && await field.inputValue()===doc.order,'找不到唯一的原始单据');
   const heads=(await list.locator('.el-table__header-wrapper th:not(.gutter)').allInnerTexts()).map(x=>x.trim());
   const cells=(await row.locator('td').allInnerTexts()).map(x=>x.trim());
-  check(cells[heads.indexOf('订单单号')]===doc.order && cells[heads.indexOf('订单状态')]==='未处理'
+  check(cells[heads.indexOf('订单单号')]===doc.order && (query?['已发货','已收货','已完成'].includes(cells[heads.indexOf('订单状态')]):cells[heads.indexOf('订单状态')]==='未处理')
     && iso(cells[heads.indexOf('订货日期')]||'')===doc.day,'原单状态或订货日期已变化，停止发货');
+  const state=cells[heads.indexOf('订单状态')];
   await row.locator('td').nth(heads.indexOf('订货日期')).dblclick();
   await page.waitForURL(url=>url.hash.startsWith('#/main/restaurantOrdersDetails?'),{timeout:10000});
   detail(page);
+  return state;
 }
 async function lines(page,doc){
   detail(page);
@@ -45,7 +48,7 @@ async function lines(page,doc){
     const code=await read('品项编号');
     const item=doc.lines.find(x=>x.code===code);
     check(item && !matched.has(code) && await read('品项名称')===item.name &&
-      await read('品项单位')===item.unit && Number(await read('订货数量'))===Number(item.ordered),
+      await read('品项单位')===item.unit && fixed(await read('订货数量'))===fixed(item.ordered),
       '品项编号、名称、单位或订货数量与采购订单不一致');
     matched.set(code,{cell,item});
   }
@@ -61,46 +64,77 @@ async function confirm(page,label,question,doc){
   await modal.getByRole('button',{name:'确定',exact:true}).click();
   await modal.waitFor({state:'hidden'});
 }
+function fixed(value,places=6){
+  const text=String(value).trim();
+  const found=/^([0-9]{1,12})(?:\.([0-9]{1,12}))?$/.exec(text);
+  const decimals=(found?.[2]||'').replace(/0+$/,'');
+  check(found&&decimals.length<=places,'数量或金额精度无效，已停止发货');
+  return BigInt(found[1]+decimals.padEnd(places,'0'));
+}
+const cents=v=>fixed(v,2);
+const sum=(rows,fn)=>rows.reduce((total,row)=>total+fn(row),0n);
+const nearest=(n,d)=>(2n*n+d)/(2n*d);
+function priceShown(actual,expected){
+  const value=fixed(actual), target=fixed(expected);
+  if(value===target)return true;
+  const digits=Math.max(2,(String(actual).trim().split('.')[1]||'').length);
+  if(digits>6)return false;
+  const scale=10n**BigInt(6-digits);
+  return value===nearest(target,scale)*scale;
+}
+function requireReceipt(doc){
+  check(doc?.paid===true && doc.basis==='receipt' && Array.isArray(doc.references) && doc.references.length
+    && doc.references.every(v=>typeof v==='string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{5,79}$/.test(v))
+    && doc.receipt===doc.references.join(',') && new Set(doc.references).size===doc.references.length
+    && typeof doc.order==='string' && doc.order && iso(doc.day)===doc.day
+    && [doc.signature,doc.digest].every(v=>/^[a-f0-9]{64}$/.test(v))
+    && Number.isSafeInteger(doc.version) && doc.version>0,'缺少有效的付款凭据或已确认对账版本');
+  check(Array.isArray(doc.lines) && doc.lines.length && new Set(doc.lines.map(x=>x.code)).size===doc.lines.length,
+    '缺少有效的商品明细，不能发货');
+  for(const line of doc.lines){
+    const qty=fixed(line.qty), cost=cents(line.amount), price=fixed(line.price);
+    check(line.code && line.name && line.unit && fixed(line.ordered)>0n && qty>0n && price>0n && cost>0n
+      && nearest(cost*10n**10n,qty)===price && nearest(qty*price,10n**10n)===cost,
+      '成交商品的数量、含税单价与价税合计不平');
+    const parts=line.allocations;
+    check(Array.isArray(parts) && parts.length && new Set(parts.map(p=>p.item)).size===parts.length
+      && parts.every(p=>doc.references.includes(p.reference) && p.item.startsWith(p.reference+'/')
+        && /^[1-9]\d*$/.test(p.item.slice(p.reference.length+1)) && p.name && p.spec
+        && fixed(p.qty)>0n && fixed(p.size)*fixed(p.count)===fixed(p.qty)*1000000n)
+      && sum(parts,p=>fixed(p.qty))===qty && sum(parts,p=>cents(p.amount))===cost,
+      '成交凭据与商品分配不一致，不能发货');
+  }
+  check(sum(doc.lines,x=>cents(x.amount))===cents(doc.total)
+    && cents(doc.total)+cents(doc.excluded)===cents(doc.goods)
+    && cents(doc.goods)+cents(doc.freight)+cents(doc.fees)===cents(doc.paidTotal),
+    '回填金额、商品实付、运费及其他费用不平');
+}
 async function verify(rows){
   for(const {cell,item} of rows){
     for(const [key,value] of [['发货数量',item.qty],['含税单价',item.price],['价税合计',item.amount]]){
       const input=cell(key).locator('input:visible');
       const actual=await input.count() ? await input.inputValue() : await cell(key).innerText();
-      // 平台按合计反算并将单价显示到分。数量、价税合计仍须逐项精确相等。
-      const rounded=key==='含税单价' && Number(actual)===Math.round(Math.round(Number(value)*1e6)/10000)/100;
-      check(actual.trim()!=='' && (Number(actual)===Number(value)||rounded),
-        key==='发货数量' && Number(item.qty)>Number(item.ordered)
+      // 缩短显示精度时，单价必须是预期单价的对应舍入值，且同一行合计必须精确到分。
+      const ok=key==='含税单价'?priceShown(actual,value):
+         key==='价税合计'?cents(actual)===cents(value):fixed(actual)===fixed(value);
+      check(ok,key==='发货数量' && fixed(item.qty)>fixed(item.ordered)
           ? '平台未接受超出订货量的实际发货数量，已暂停，请人工核对采购订单'
           : '发货数量、含税单价或价税合计回读不符，未确认本次发货');
     }
   }
 }
 async function ship(page,doc){
-  check(doc.paid===true && doc.receipt && !doc.basis,'缺少有效的付款凭据');
-  await submit(page,doc);
-}
-async function shipCart(page,doc){
-  check(doc.paid===false && doc.basis==='cart' && !doc.receipt && doc.total &&
-    doc.lines.reduce((s,r)=>s+Math.round(Number(r.amount)*100),0)===Math.round(Number(doc.total)*100),
-    '购物车明细与回填合计不符');
-  await submit(page,doc);
-}
-function verifiedQuantity(item){
-  const ordered=Number(item.ordered), qty=Number(item.qty);
-  if(![ordered,qty].every(n=>Number.isFinite(n)&&n>0))return false;
-  if(qty*5>=ordered*4 && qty*5<=ordered*6)return true;
-  const packs=item.nearestPacks;
-  return Array.isArray(packs) && packs.length>0 &&
-    packs.every(p=>Number.isInteger(p.count)&&p.count>0&&Number(p.size)>0) &&
-    Math.abs(packs.reduce((n,p)=>n+Number(p.size)*p.count,0)-qty)<1e-9;
-}
-async function submit(page,doc){
-  check(doc.lines.length && doc.lines.every(x=>verifiedQuantity(x) &&
-    Number(x.amount)>0 && Number(x.price)>0 && Math.round(Number(x.price)*Number(x.qty)*100)===Math.round(Number(x.amount)*100)),
-    '缺少有效的商品明细，不能发货');
+  requireReceipt(doc);
   await findOrder(page,doc);
   await fillOrder(page,doc);
   await sendOrder(page,doc);
+}
+async function status(page,doc){
+  requireReceipt(doc);
+  const state=await findOrder(page,doc,true);
+  if(state==='已发货')await page.getByText('取消发货',{exact:true}).filter({visible:true}).first().waitFor();
+  await verify(await lines(page,doc));
+  return 'shipped';
 }
 async function fillOrder(page,doc){
   await lines(page,doc);
@@ -128,8 +162,8 @@ async function fillOrder(page,doc){
     }
     const amount=cell('价税合计').locator('input:visible');
     const quantity=cell('发货数量').locator('input:visible');
-    if(await quantity.count() && Number(await quantity.inputValue())===Number(item.qty) &&
-       await amount.count() && await amount.isEditable() && Number(await amount.inputValue())!==Number(item.amount)){
+    if(await quantity.count() && fixed(await quantity.inputValue())===fixed(item.qty) &&
+       await amount.count() && await amount.isEditable() && cents(await amount.inputValue())!==cents(item.amount)){
       await amount.click();
       await amount.selectText();
       await amount.pressSequentially(item.amount,{delay:95});
@@ -146,4 +180,4 @@ async function sendOrder(page,doc){
   await page.getByText('取消发货',{exact:true}).first().waitFor();
   await verify(await lines(page,doc));
 }
-module.exports={ship,shipCart};
+module.exports={ship,status,requireReceipt};

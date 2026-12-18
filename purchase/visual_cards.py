@@ -10,7 +10,7 @@ import re
 import unicodedata
 
 from .device import Review
-from .cards import monthly_sales
+from .cards import monthly_sales, purchase_label
 from .packing import Product
 
 
@@ -97,7 +97,7 @@ def visual_cards(words, width, *, allow_ungraded=False):
                 for px, py, text in reversed(labels[:i]):
                     if y - py > width * .12 or py <= last_sale:
                         break
-                    if (.30 * width <= px < .76 * width and re.search(r"[一-龥]{2}", text)
+                    if (.30 * width <= px < .76 * width and re.search(r"[一-龥]{2}", text) and not purchase_label([text])
                             and not re.search(r"[¥￥]|月售|进店|售罄|补货|瑕疵率|品质等级", text)):
                         titles.append((py, text, ""))
                         break
@@ -119,7 +119,7 @@ def visual_cards(words, width, *, allow_ungraded=False):
                 and not any(mark in title for mark in ("…", "..."))
                 and not any(re.search(r"全部\d+个供应商报价|补货中|已售罄|商品缺货", t) for _, _, t in body)):
             for x, y, t in body:
-                spec = re.match(r"(\d+(?:\.\d+)?)(斤|千克|公斤|克|kg|g|个|件|枚|袋|包|盒)¥", t)
+                spec = re.match(r"(\d+(?:\.\d+)?)(斤|千克|公斤|克|kg|g|个|件|枚|袋|包|盒|瓶)¥", t)
                 if not spec or Decimal(spec[1]) <= 0:
                     continue
                 prices = [
@@ -135,10 +135,14 @@ def visual_cards(words, width, *, allow_ungraded=False):
                              and (m := re.fullmatch(rf"¥(\d+(?:\.\d{{1,2}})?)/{spec[2]}", v.replace("·", ".")))]
                     if pack and len(rates) == 1 and abs(Decimal(pack[1]) / Decimal(spec[1]) - rates[0]) <= Decimal("0.005"):
                         prices = [Decimal(pack[1])]
+                    elif pack and not rates and Decimal(spec[1]) == 1 and spec[2] in {"袋", "包", "瓶", "盒", "件"}:
+                        # 单个容器的明确标价即该份包价；多件装仍须有可复核的单位价或总价。
+                        prices = [Decimal(pack[1])]
                 if len(prices) == 1 and prices[0] > 0:
+                    label = purchase_label(t for _, h, t in body if h <= sales[0][0] or abs(h-y)<width*.02)
                     products.append(
                         (Product(name, vendors[0], spec[1] + spec[2], Decimal(spec[1]), spec[2], prices[0],
-                                 sales=sales[0][1], quality=grade), y)
+                                 sales=sales[0][1], quality=grade, bought=bool(label), purchase_label=label), y)
                     )
         cards.append(
             VisualCard(name, grade, sales[0][1], sales[0][0], tuple(products), expand[0] if len(expand) == 1 else None)
