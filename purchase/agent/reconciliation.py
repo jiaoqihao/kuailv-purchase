@@ -212,7 +212,9 @@ def reconcile(t, saved, receipts, edits=None):
         paid=sum((amount(p["amount"]) for p in rows),Decimal())
         price=""
         if not rows:
-            problems.append(line["name"]+" · 未采购或尚未确认归属，禁止用原订货量代填")
+            # 没有成交归属的原单行：不能套用原订货量或历史价。只允许经人工确认后按“未采购 0”回填。
+            # 本行不写 problems，其余有成交证据的品项仍正常核算；确认本版对账即确认该行为未采购。
+            price=""
         else:
             try:
                 price=unit_price(paid,qty)
@@ -318,7 +320,9 @@ def shipping_document(db, source, *, trace=None):
     require(current,"缺少已确认的对账凭据")
     data=check_version(db,t,saved,current["version"],current["digest"],confirmed=True,trace=trace)
     refs=list(data["receipt_hashes"])
+    # 未采购行没有成交单价，回填时必须作为 0 单价、0 数量、0 金额发送（不是原订货量）。
+    lines=[dict(line,price=(line["price"] or "0")) for line in data["lines"]]
     return dict(day=saved["doc"]["day"],order=t["order_id"],basis="receipt",paid=True,
                 receipt=",".join(refs),references=refs,signature=t["signature"],version=current["version"],
-                digest=current["digest"],lines=data["lines"],total=data["total"],goods=data["goods"],
+                digest=current["digest"],lines=lines,total=data["total"],goods=data["goods"],
                 paidTotal=data["paid"],freight=data["freight"],fees=data["fees"],excluded=data["excluded"])

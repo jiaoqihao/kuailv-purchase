@@ -74,11 +74,11 @@ class DownloadSession:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    def run(self, directory: Path, day: str) -> None:
+    def run(self, directory: Path, day: str, state: str = "未处理") -> None:
         if self.mode == "rehearsal":
             from .rehearsal import workbook
             workbook(directory, day)
-        self._request(directory, day)
+        self._request(directory, day, state=state)
 
     def ship(self, document):
         if self.mode == "cart":
@@ -103,7 +103,7 @@ class DownloadSession:
                 raise ValueError("商龙查询单号或日期不符")
             return result["state"]
 
-    def _request(self, directory, day, shipment=None, query=None):
+    def _request(self, directory, day, shipment=None, query=None, state=None):
         if self.process is None or self.process.poll() is not None:
             self.close()
             if shipment:
@@ -120,7 +120,7 @@ class DownloadSession:
         deadline = Timer(600, proc.kill)
         deadline.start()
         try:
-            request = json.dumps({"day": day, "dir": str(directory), "shipment": shipment, "query": query})
+            request = json.dumps({"day": day, "dir": str(directory), "shipment": shipment, "query": query, "state": state})
             proc.stdin.write((request + "\n").encode("ascii"))
             proc.stdin.flush()
             result = proc.stdout.readline()
@@ -228,7 +228,7 @@ def fetch_today(folder: Path, login: bytes = b"", *, session: DownloadSession | 
     return fetch_day(folder,day,login,session=session,current=True)
 
 
-def fetch_day(folder,day,login=b"",*,session=None,current=False):
+def fetch_day(folder,day,login=b"",*,session=None,current=False,state="未处理"):
     """回填复查原单按订货日导出。普通扫描仍强制使用今天。"""
     if not re.fullmatch(r"\d{4}-\d\d-\d\d",day) or not current and (
             datetime.fromisoformat(day).date()>datetime.now(_ZONE).date()):
@@ -238,7 +238,7 @@ def fetch_day(folder,day,login=b"",*,session=None,current=False):
         if session is None:
             _run_download(directory, day, login)
         else:
-            session.run(directory, day)
+            session.run(directory, day, state)
         try:
             manifest = (directory / _MANIFEST).read_bytes()
             _, pages = _manifest(manifest, day)

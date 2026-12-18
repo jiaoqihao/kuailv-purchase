@@ -161,7 +161,7 @@ class Model:
 
     def ask(self, role, fields, *, images=(), thinking=False, validate=None, max_tokens=3600):
         cancellation.check()
-        if role not in {"buyer", "observer", "recovery", "reviewer", "reselect", "intent", "test"}:
+        if role not in {"buyer", "observer", "recovery", "reviewer", "reselect", "intent", "test", "receiptmatch"}:
             raise Review("模型角色未授权")
         system = SYSTEM + "\n" + ((PROMPTS / (role + ".md")).read_text("utf-8")
                                   if role != "test" else '识别图片的纯色。只输出 {"color":"red|blue|green|yellow"}。')

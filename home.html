@@ -437,7 +437,7 @@ function render(s){
   $('saveKey').disabled=$('clearKey').disabled=s.running||s.scheduled;
   if(s.manualCarts)renderCarts(s.manualCarts);
   steps[4].lastChild.textContent='成交对账';
-  $('foot').textContent=(automatic?'保持手机解锁，快驴停在首页、购物车或订单页。':'读取需求时无需连接手机。点击「我已付款」前，请连接并解锁手机，打开快驴。')+'程序按成交记录回填，运费及其他费用单列。';
+  $('foot').textContent=(automatic?'保持手机解锁，快驴停在首页、购物车或订单页。':'读取需求时无需连接手机。点击「已付款 · 一键回填商龙」前，请连接并解锁手机，打开快驴。')+'程序按成交记录回填，运费及其他费用单列。';
  }
  pending=s.approval;
  $('bill').hidden=!pending;

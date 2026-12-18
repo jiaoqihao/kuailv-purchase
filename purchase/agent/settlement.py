@@ -23,7 +23,7 @@ def panel(db, t, saved, stage):
                  "placed","paid_at","items","goods","total","freight","fees","summary","screenshots",
                  "state","needs_allocation","order_discount")}
                  | {"selected":selected, "match":match})
-    if t["phase"] in {Phase.DIFFERENCES,Phase.VERIFIED,Phase.WRITING,Phase.UNKNOWN}:
+    if t["phase"] in {Phase.DIFFERENCES,Phase.VERIFIED,Phase.WRITING,Phase.UNKNOWN,Phase.DONE}:
         out["reconciliation"] = latest(db,source)
     return out
 
@@ -89,8 +89,16 @@ def run_paid(host, order, report):
     require(row,"缺少原订单处理记录")
     if t["phase"]==Phase.DONE and row[0]=="cart_shipped":
         return "done","已发货，跳过重复请求"
+    one_click=bool(db.execute("SELECT 1 FROM agent_events WHERE source=? AND event='一键回填申请'", (source,)).fetchone())
     if t["phase"]==Phase.READING and row[0]=="cart_ready":
-        return read_order(host,source,report)
+        result,message=read_order(host,source,report)
+        if one_click and task(db,source)["phase"]==Phase.SELECT:
+            from .autoflow import auto_advance
+            return auto_advance(host,order,report)
+        return result,message
+    if one_click and t["phase"] in {Phase.SELECT,Phase.DIFFERENCES,Phase.VERIFIED} and row[0]=="cart_ready":
+        from .autoflow import auto_advance
+        return auto_advance(host,order,report)
     if t["phase"] not in {Phase.WRITING,Phase.UNKNOWN}:
         return "awaiting_confirmation",t["message"] or t["phase"]
     intent=db.execute("""SELECT json_extract(data,'$.version'),json_extract(data,'$.digest')

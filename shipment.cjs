@@ -11,7 +11,7 @@ function detail(page){
 async function findOrder(page,doc,query=false){
   assertSite(page.url());
   check(new URL(page.url()).hash.split('?')[0]===new URL(ordersUrl).hash,'当前不在餐企订单页');
-  await filters(page,doc.day,true,query?'全部':'未处理');
+  await filters(page,doc.day,true,'全部');
   const field=page.getByPlaceholder('请输入订单编号',{exact:true});
   await field.fill(doc.order);
   await page.getByText('查询',{exact:true}).click();
@@ -21,7 +21,8 @@ async function findOrder(page,doc,query=false){
   check(await row.count()===1 && await field.inputValue()===doc.order,'找不到唯一的原始单据');
   const heads=(await list.locator('.el-table__header-wrapper th:not(.gutter)').allInnerTexts()).map(x=>x.trim());
   const cells=(await row.locator('td').allInnerTexts()).map(x=>x.trim());
-  check(cells[heads.indexOf('订单单号')]===doc.order && (query?['已发货','已收货','已完成'].includes(cells[heads.indexOf('订单状态')]):cells[heads.indexOf('订单状态')]==='未处理')
+  check(cells[heads.indexOf('订单单号')]===doc.order
+    && (query?['已发货','已收货','已完成'].includes(cells[heads.indexOf('订单状态')]):['未处理','待发货'].includes(cells[heads.indexOf('订单状态')]))
     && iso(cells[heads.indexOf('订货日期')]||'')===doc.day,'原单状态或订货日期已变化，停止发货');
   const state=cells[heads.indexOf('订单状态')];
   await row.locator('td').nth(heads.indexOf('订货日期')).dblclick();
@@ -93,6 +94,13 @@ function requireReceipt(doc){
     '缺少有效的商品明细，不能发货');
   for(const line of doc.lines){
     const qty=fixed(line.qty), cost=cents(line.amount), price=fixed(line.price);
+    if(qty===0n){
+      // 未采购的原单行（人工确认对账后）只能按 0 回填，绝不能套原订货量或估价。
+      check(line.code && line.name && line.unit && fixed(line.ordered)>0n && price===0n && cost===0n
+        && Array.isArray(line.allocations) && line.allocations.length===0,
+        '未采购行必须为零数量、零单价、零金额，且不得有成交归属');
+      continue;
+    }
     check(line.code && line.name && line.unit && fixed(line.ordered)>0n && qty>0n && price>0n && cost>0n
       && nearest(cost*10n**10n,qty)===price && nearest(qty*price,10n**10n)===cost,
       '成交商品的数量、含税单价与价税合计不平');

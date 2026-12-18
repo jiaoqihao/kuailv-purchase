@@ -51,7 +51,7 @@ async function filters(page,day,edit=false,state='未处理'){
   }
   check(iso(await start.inputValue())===day && iso(await end.inputValue())===day,'网页日期未锁定为原订货日，已取消导出');
 }
-function parseGrid({headers,rows,total,current},day,number){
+function parseGrid({headers,rows,total,current},day,number,want='未处理'){
   const fields=['订单单号','订货日期','订单状态'].map(label=>{
     check(headers.filter(x=>x===label).length===1,'餐企订单表头变化，无法核对订单号、订货日期和状态');
     return headers.indexOf(label);
@@ -60,7 +60,7 @@ function parseGrid({headers,rows,total,current},day,number){
   check((total===0)===(rows.length===0)&&rows.length<=total,'订单行数与分页信息不符');
   const ids=rows.map(({values})=>{
     const [id,date,state]=fields.map(i=>values[i]||'');
-    check(id && iso(date)===day && state==='未处理','网页出现缺少单号、日期不符或已处理的订单，已停止');
+    check(id && iso(date)===day && state===want,'网页出现缺少单号、日期或状态不符的订单，已停止');
     return id;
   });
   check(ids.length===new Set(ids).size,'同一页出现重复订单号，已停止');
@@ -81,7 +81,7 @@ async function grid(page){
   const current=Number((await pager.locator('.el-pager .active').first().innerText()).trim());
   return {headers,rows,total:match?Number(match[1]):NaN,current,table,tr,pager};
 }
-async function waitGrid(page,day,number){
+async function waitGrid(page,day,number,want='未处理'){
   await page.waitForLoadState('networkidle',{timeout:7000}).catch(()=>{});
   let last='',stable=0,issue;
   for(let i=0;i<25;i++){
@@ -90,7 +90,7 @@ async function waitGrid(page,day,number){
     if(await page.locator('.el-loading-mask:visible').count()){stable=0;continue;}
     try{
       const data=await grid(page);
-      const info=parseGrid(data,day,number);
+      const info=parseGrid(data,day,number,want);
       const key=JSON.stringify(info);
       stable=key===last?stable+1:0;last=key;
       if(stable>=(info.total===0?6:2))return {...data,...info};
@@ -101,17 +101,17 @@ async function waitGrid(page,day,number){
   }
   throw issue||new Notice('查询结果尚未稳定，请稍后重试');
 }
-async function checkedGrid(page,view,day,number){
+async function checkedGrid(page,view,day,number,want='未处理'){
   pageIsOrders(page);
-  await filters(page,day);
+  await filters(page,day,false,want);
   const current=await grid(page);
-  const now=parseGrid(current,day,number);
+  const now=parseGrid(current,day,number,want);
   check(now.total===view.total && JSON.stringify(now.ids)===JSON.stringify(view.ids),
     '第'+number+'页的订单数量、顺序或单号已改变，未导出，请重新查询');
   return current;
 }
-async function selectRows(page,view,day,number,selected){
-  let data=await checkedGrid(page,view,day,number);
+async function selectRows(page,view,day,number,selected,want='未处理'){
+  let data=await checkedGrid(page,view,day,number,want);
   const done=()=>data.rows.every(row=>row.selected===selected);
   if(!done() && data.rows.every(row=>row.selected!==selected)){
     const head=data.table.locator('.el-table__header-wrapper th .el-checkbox:visible');
@@ -120,7 +120,7 @@ async function selectRows(page,view,day,number,selected){
   // Element 表头全选有防抖。等待列表稳定后，仅补点仍缺失的行。
   for(let i=0;i<10&&!done();i++){
     await pause(120);
-    data=await checkedGrid(page,view,day,number);
+    data=await checkedGrid(page,view,day,number,want);
   }
   if(!done()){
     for(let i=0;i<data.rows.length;i++){
@@ -134,26 +134,26 @@ async function selectRows(page,view,day,number,selected){
       await target.click();
       for(let k=0;k<10;k++){
         await pause(100);
-        data=await checkedGrid(page,view,day,number);
+        data=await checkedGrid(page,view,day,number,want);
         if(data.rows[i].selected===selected)break;
       }
       check(data.rows[i].selected===selected,'第'+number+'页第'+(i+1)+'行勾选状态未更新，已停止');
     }
   }
   await pause(180);
-  data=await checkedGrid(page,view,day,number);
+  data=await checkedGrid(page,view,day,number,want);
   check(done(),'第'+number+'页勾选状态未稳定，已停止');
 }
-async function exportOne(page,view,day,number,directory){
+async function exportOne(page,view,day,number,directory,want='未处理'){
   const {ids}=view;
-  await selectRows(page,view,day,number,true);
+  await selectRows(page,view,day,number,true,want);
   pageIsOrders(page);
   await page.getByText('导出',{exact:true}).click();
   const modal=page.locator('.el-message-box:visible,.el-dialog:visible').filter({hasText:/是否确定导出所选单据[?？]?/});
   await modal.waitFor({state:'visible'});
   const ok=modal.getByRole('button',{name:'确定',exact:true});
   pageIsOrders(page);
-  const confirmed=await checkedGrid(page,view,day,number);
+  const confirmed=await checkedGrid(page,view,day,number,want);
   check(confirmed.rows.every(row=>row.selected),'确认导出前勾选发生变化，已停止');
   const [download]=await Promise.all([page.waitForEvent('download',{timeout:45000}),ok.click()]);
   check(/\.xlsx$/i.test(download.suggestedFilename()),'导出结果并非 Excel 清单');
@@ -161,17 +161,17 @@ async function exportOne(page,view,day,number,directory){
   await download.saveAs(path.join(directory,file));
   return {file,ids};
 }
-async function download(page,day,directory,setStage=()=>{}){
+async function download(page,day,directory,setStage=()=>{},want='未处理'){
   check(/^\d{4}-\d\d-\d\d$/.test(day),'订货日期格式错误');
-  await filters(page,day,true);
+  await filters(page,day,true,want);
   setStage('查询当天未处理订单');
   await page.getByText('查询',{exact:true}).click();
   const pages=[], seen=new Set();
   let expected;
   for(let number=1;;number++){
     setStage('核对第'+number+'页订单');
-    const view=await waitGrid(page,day,number);
-    await filters(page,day);
+    const view=await waitGrid(page,day,number,want);
+    await filters(page,day,false,want);
     if(expected===undefined)expected=view.total;
     check(view.total===expected,'导出期间订单总数发生变化，请重新下载');
     if(!expected)break;
@@ -180,11 +180,11 @@ async function download(page,day,directory,setStage=()=>{}){
     }
     check(seen.size<=expected,'分页记录超出网页订单数');
     setStage('导出第'+number+'页勾选订单');
-    pages.push(await exportOne(page,view,day,number,directory));
+    pages.push(await exportOne(page,view,day,number,directory,want));
     if(seen.size===expected)break;
     const next=view.pager.locator('button.btn-next');
     check(await next.isEnabled(),'下一页不可用，未保存不完整清单');
-    await selectRows(page,view,day,number,false);
+    await selectRows(page,view,day,number,false,want);
     await next.click();
   }
   check(seen.size===expected,'订单导出未完成');

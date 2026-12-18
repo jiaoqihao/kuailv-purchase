@@ -70,7 +70,7 @@ async function serve(input, output, launch=launchSession, allowShipment=false, c
   requests.once('close',close);
   try {
     for await(const line of requests) {
-      const {day,dir,shipment,query}=JSON.parse(line);
+      const {day,dir,shipment,query,state}=JSON.parse(line);
       let stage='启动浏览器';
       try {
         const user=shipment?null:await credentials();
@@ -103,7 +103,7 @@ async function serve(input, output, launch=launchSession, allowShipment=false, c
             await fs.writeFile(path.join(dir,'status.json'),JSON.stringify({day,order:query.order,state}),{flag:'wx'});
           }else{
             stage='筛选指定日期未处理订单';
-            await download(page,day,dir,s=>{stage=s});
+            await download(page,day,dir,s=>{stage=s},state||undefined);
           }
         }
         output.write('ok\n');

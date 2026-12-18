@@ -109,7 +109,14 @@ class Pipeline:
             return self.process(plan, report)
 
     def export_day(self, day):
-        path=fetch_day(self.folder, day, session=self.session)
+        try:
+            path=fetch_day(self.folder, day, session=self.session)
+        except ValueError as exc:
+            # 已有人工保存/发起过发货的单据可能从“未处理”转为“待发货”，仍需允许回读原单核验。
+            if "今天暂无未处理订单" not in str(exc): raise
+            # 首次查询把页面留在“未处理”筛选；关掉该会话重新登录，避免复用旧筛选状态。
+            self.session.close()
+            path=fetch_day(self.folder, day, session=self.session, state="待发货")
         return prepare(self.db, path, use_local=True)
 
     def paid_job(self, order, report):

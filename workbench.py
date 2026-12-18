@@ -300,19 +300,23 @@ class Home:
                 if data.get("engine") != self.scanner.state["purchase_engine"]:
                     raise ValueError("采购模式已改变，请刷新后核对")
                 return self.scanner.start(expected_auto=data["auto_purchase"], retry=(order,archive))
-        if action == "manual-paid" and self.carts:
+        if action in {"manual-paid", "one-click-backfill"} and self.carts:
             order = data.get("order")
             with self.scanner.lock:
                 if self.scanner.control and self.scanner.control.order == order:
                     raise ValueError("本单正在收尾，请稍后再确认付款")
             if self.carts.confirm(order, data.get("ticket")):
+                if action == "one-click-backfill":
+                    from purchase.agent.checkpoint import event, order_source
+                    with closing(open_db(self.carts.path)) as db:
+                        event(db, order_source(order), "一键回填申请", {"at": str(data.get("at", ""))[:40]})
                 self.scanner.queue_writeback(order)
             else:
                 with self.scanner.lock:
                     self.scanner.lock.notify_all()
             action = "status"
         if action in {"reread", "choose-receipts", "map-items", "approve-deal", "ship-deal",
-                      "query-shipment", "resume-deal"} and self.carts:
+                      "query-shipment", "resume-deal", "auto-fill"} and self.carts:
             from purchase.agent.recordbook import authorize, begin_reread
             from purchase.agent.reconciliation import edit, approve
             from purchase.agent.schemas import Phase
@@ -337,6 +341,9 @@ class Home:
                     _,_,_,stage,_,_,_ = authorize(db,order,ticket,{Phase.WRITING})
                     if stage!="cart_ready":
                         raise ValueError("处理结果待核实，请只读查询商龙")
+                    queued=True
+                elif action=="auto-fill":
+                    authorize(db,order,ticket,{Phase.SELECT,Phase.DIFFERENCES,Phase.VERIFIED})
                     queued=True
                 else:
                     _,_,_,stage,_,_,_ = authorize(db,order,ticket,{Phase.UNKNOWN,Phase.WRITING})

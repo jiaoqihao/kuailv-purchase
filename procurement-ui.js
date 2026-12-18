@@ -181,10 +181,10 @@ function reviewBeforePayment(c,panel){
  if(c.reviews?.length)reviewPanel(c,panel);
  else packLines(c,panel);
  const ready=c.legacy||c.phase==='等待人工付款';
- const btn=buttonFor(c.legacy?'旧单已处理':'我已付款，读取购买记录',async()=>{
+ const btn=buttonFor(c.legacy?'旧单已处理':'已付款 · 一键回填商龙',async()=>{
   const msg=c.legacy?'已核实旧单付款及发货情况，允许同店下一单继续？':
-    '是否已在快驴完成付款？确认后程序会打开购买记录，展开订单详情。此步不会回填或发货。';
-  if(confirm(c.order+' · '+c.store+'\n'+msg))await changeDeal(c,'manual-paid');
+    '确认已在快驴完成付款？\n系统会自动读取成交明细、用内置模型匹配原单需求，并把结果回填商龙（漏买项按0回填）。';
+  if(confirm(c.order+' · '+c.store+'\n'+msg))await changeDeal(c,'one-click-backfill');
  });
  btn.disabled=!ready;
  const actions=tag('div','','payActions');
@@ -199,9 +199,9 @@ function reviewBeforePayment(c,panel){
  const paymentRow=toolsRow(tag('b',c.demandOnly?'原单共 '+c.demand.length+' 个品项':'采购建议合计 '+money(c.total)),actions);
  paymentRow.classList.add('paymentRow');
  panel.append(paymentRow,
-  tag('small',c.demandOnly?'请按需求自行在快驴选购并付款。付款后保持手机解锁，再点击「我已付款」读取订单详情。':
+  tag('small',c.demandOnly?'请按需求自行在快驴选购并付款。付款后保持手机解锁，点击上方按钮，系统会自动读取成交并回填商龙。':
    c.legacy?'先核对旧单，避免重复付款。':ready?
-   '可以在快驴调整商品或分次付款。完成付款后，保持手机解锁，点击上方按钮。':
+   '可以在快驴调整商品或分次付款。付款后保持手机解锁，点击上方按钮，系统会自动回填商龙。':
    '请先复核替代、缺项及数量差异。接管后可在快驴手动调整本单。'));
 }
 function receiptChoices(c,panel,canEdit){
@@ -331,11 +331,12 @@ function reconcilePanel(c,panel,readOnly){
  for(const row of data.lines){
   const details=productCell(row.name,row.code);
   for(const p of row.allocations)details.append(tag('small',p.item+' · '+p.name+' '+p.spec+' × '+p.count+' · '+p.qty+row.unit+' · '+money(p.amount)+(p.note?' · '+p.note:'')));
-  if(!row.allocations.length)details.append(tag('span','未采购或待确认','attention'));
+  if(!row.allocations.length)details.append(tag('span','未采购 · 本单按0回填','attention'));
   const ordered=row.ordered+row.unit;
-  dataRow(body,[details,ordered,actualQty(ordered,row.qty+row.unit),row.price?'¥'+row.price:'待核对',money(row.amount)]);
+  dataRow(body,[details,ordered,actualQty(ordered,row.qty+row.unit),row.price?'¥'+row.price:'未采购',money(row.amount)]);
  }
  panel.append(lines);
+ if(data.lines.some(row=>!row.allocations.length)) panel.append(tag('p','有未采购品项：确认本版对账后，商龙将按发货数量 0、含税单价 0、价税合计 0 回填；不套用原订货量或估价。','attention'));
  const totals=tag('div','','sumGrid');
  for(const [label,key] of [['商品实付','goods'],['运费','freight'],['其他费用','fees'],['快驴实付','paid'],['已排除','excluded'],['商龙回填','total']]){
   const el=tag('div','');el.append(tag('small',label),tag('strong',money(data[key])));totals.append(el);
@@ -350,22 +351,32 @@ function reconcilePanel(c,panel,readOnly){
 }
 function afterPayment(c,panel){
  const locked=['商龙回填中','等待核实发货结果'].includes(c.phase);
+ const done=c.phase==='已完成';
  const saved=disclosure(c.demandOnly?'查看原始采购需求':'查看付款前建议 · '+money(c.total));packLines(c,saved);
  panel.append(saved,tag('small','付款声明 '+c.declared+' · 本店订单保护中'));
  if(c.message)panel.append(tag('p',c.message,c.phase==='异常挂起'?'attention':''));
- if(c.receipts?.length)receiptChoices(c,panel,!locked);
- if(c.reconciliation)reconcilePanel(c,panel,locked);
- if(c.stage==='cart_filling'||(c.stage==='paid'&&locked)){
-  panel.append(toolsRow(buttonFor('只读查询发货结果',()=>changeDeal(c,'query-shipment'))));
+ if(done){
+  const d=c.reconciliation?.data;
+  panel.append(tag('p','已自动回填商龙并核实发货。','pass'));
+  if(d)panel.append(tag('small','商龙回填合计 '+money(d.total)+' 元 · 已排除 '+money(d.excluded)+' 元 · '+d.lines.filter(x=>!x.allocations.length).length+' 项未采购按 0 回填'));
  }else if(locked){
-  panel.append(toolsRow(buttonFor('恢复已确认的回填任务',()=>{
-   if(confirm('恢复已经确认的回填和发货请求？'))return changeDeal(c,'resume-deal');
-  },'quiet')));
+  panel.append(tag('p','系统正在自动回填商龙，无需操作；稍候会自动显示结果。','subtle'));
+  panel.append(toolsRow(buttonFor('只读查询发货结果',()=>changeDeal(c,'query-shipment'))));
  }else{
-  panel.append(toolsRow(buttonFor('重新读取购买记录',()=>{
-   if(confirm('将重新打开快驴订单详情，已有对账确认将失效。继续？'))return changeDeal(c,'reread');
-  },'quiet')));
+  panel.append(tag('p','系统会自动读取成交、用内置模型匹配原单需求并回填商龙，不需要人工分配。','subtle'));
+  if(['等待选择购买订单','对账中','等待确认差异','成交已核验'].includes(c.phase)){
+   panel.append(toolsRow(buttonFor('继续自动回填',()=>changeDeal(c,'auto-fill'))));
+  }
+  if(c.phase==='异常挂起'||c.phase==='等待确认差异'){
+   panel.append(toolsRow(buttonFor('重新读取购买记录',()=>{
+    if(confirm('将重新打开快驴订单详情，已有对账确认将失效。继续？'))return changeDeal(c,'reread');
+   },'quiet')));
+  }
  }
+ const details=disclosure('查看回填明细（只读）');
+ if(c.receipts?.length)receiptChoices(c,details,false);
+ if(c.reconciliation)reconcilePanel(c,details,true);
+ panel.append(details);
 }
 function renderCarts(carts){
  const section=$('manualCarts'), key=JSON.stringify(carts);
