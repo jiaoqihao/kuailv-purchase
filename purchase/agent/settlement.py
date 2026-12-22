@@ -25,7 +25,15 @@ def panel(db, t, saved, stage):
                  | {"selected":selected, "match":match})
     if t["phase"] in {Phase.DIFFERENCES,Phase.VERIFIED,Phase.WRITING,Phase.UNKNOWN,Phase.DONE}:
         out["reconciliation"] = latest(db,source)
+    if t["phase"] == Phase.DIFFERENCES:
+        out["matching"] = _request(db, source) == ("仅自动对账申请", t["version"])
     return out
+
+
+def _request(db, source):
+    return db.execute("""SELECT event,json_extract(data,'$.version') FROM agent_events
+        WHERE source=? AND event IN ('一键回填申请','仅自动对账申请') ORDER BY id DESC LIMIT 1""",
+        (source,)).fetchone()
 
 
 def request_shipping(db, order, ticket, version, digest):
@@ -89,7 +97,11 @@ def run_paid(host, order, report):
     require(row,"缺少原订单处理记录")
     if t["phase"]==Phase.DONE and row[0]=="cart_shipped":
         return "done","已发货，跳过重复请求"
-    one_click=bool(db.execute("SELECT 1 FROM agent_events WHERE source=? AND event='一键回填申请'", (source,)).fetchone())
+    request = _request(db, source)
+    if request == ("仅自动对账申请", t["version"]) and t["phase"]==Phase.DIFFERENCES and row[0]=="cart_ready":
+        from .autoflow import auto_advance
+        return auto_advance(host, order, report, preview=True)
+    one_click = request == ("一键回填申请", t["version"])
     if t["phase"]==Phase.READING and row[0]=="cart_ready":
         result,message=read_order(host,source,report)
         if one_click and task(db,source)["phase"]==Phase.SELECT:

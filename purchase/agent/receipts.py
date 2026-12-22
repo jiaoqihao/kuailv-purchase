@@ -166,8 +166,14 @@ def _items(labels, refs):
         nets = [m[1] for t in block if (m := NET.fullmatch(t))]
         quantities = [int(m[1]) for t in block if (m := QTY.fullmatch(t))]
         require(len(quantities) == 1 and len(values) == 1 and len(nets) <= 1, "商品份数、单价或实付证据不完整 · " + name)
-        count, listed = quantities[0], amount(values[0],zero=False)
+        # 只认紧邻本行品名的独立赠品标签，不能按零价或标题中的“赠品”猜测。
+        gift = i >= 2 and labels[i-2] == "赠品"
+        count, listed = quantities[0], amount(values[0])
         net = amount(nets[0]) if nets else None
+        if gift:
+            require(listed == 0 and net == 0, "赠品单价和实付必须明确为零 · " + name)
+        else:
+            require(listed > 0, "成交金额无效，零单价商品缺少赠品标记 · " + name)
         spec = SPEC.fullmatch(labels[i])[1].strip()
         reference = [amount(m[1]) for t in block if (m := re.fullmatch(r"¥"+MONEY,t))]
         supplier = _next(block, "供应商", optional=True) or _next(block,"商家",optional=True)
@@ -175,13 +181,16 @@ def _items(labels, refs):
         weight = [t.removeprefix("实收净重") for t in block if t.startswith("实收净重")]
         ref_price = next((p for p in reference if p >= listed), None) if "折" in labels[max(0,i-2):i] else None
         discount = (ref_price or listed)*count-net if net is not None else None
+        evidence_start = i-2 if gift else i-1
         result.append(dict(position=position, name=name, spec=spec, count=count, supplier=supplier,
                            listed=number(listed), reference_price=number(ref_price) if ref_price else "",
                            net=number(net) if net is not None else None,
                            discount=number(discount) if discount is not None and discount >= 0 else None,
                            actual=actual[0] if actual else "", received=weight[0] if weight else "",
-                           evidence=refs[i-1:i+1+max([k for k,v in enumerate(block)
+                           evidence=refs[evidence_start:i+1+max([k for k,v in enumerate(block)
                                      if QTY.fullmatch(v) or PRICE.fullmatch(v) or NET.fullmatch(v)])+1]))
+        if gift:
+            result[-1]["gift"] = True
     return result
 
 
@@ -291,10 +300,12 @@ def match(t, saved, receipt, *, address=None):
     if not in_time:
         reasons.append("购买时间不在本次采购期间")
     packs = saved.get("packs", [])
-    overlap = sum(any(same_title(p["name"], x["name"]) for p in packs) for x in receipt["items"])
+    overlap = sum(any(same_title(p["name"], x["name"]) for p in packs)
+                  for x in receipt["items"] if not x.get("gift"))
     count = sum(p["count"] for p in packs)
     actual = sum(x["count"] for x in receipt["items"])
     same_total = (saved["doc"].get("basis") != "demand" and receipt["goods"] is not None
+                  and saved["doc"]["total"] is not None
                   and amount(saved["doc"]["total"]) == amount(receipt["goods"]))
     exact = (not reasons and same_address and paid is not None and same_total and actual == count
              and overlap == len(packs) == len(receipt["items"]) and overlap > 0)

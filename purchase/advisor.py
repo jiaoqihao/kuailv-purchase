@@ -3,6 +3,8 @@
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
+from concurrent.futures import Future
+from threading import BoundedSemaphore, Event, Thread
 from hashlib import sha256
 import time
 import os
@@ -56,6 +58,42 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+_model_reads = BoundedSemaphore(4)
+
+
+def read_model(req, timeout, limit):
+    """限制整个模型请求的时间。后台只读取响应，不接触手机、决策或订单数据库。"""
+    from .cancellation import check
+    check()
+    deadline = time.monotonic() + timeout
+    if not _model_reads.acquire(blocking=False):
+        raise TimeoutError("模型连接尚未释放")
+    result, finished = Future(), Event()
+
+    def read():
+        try:
+            with request.build_opener(NoRedirect()).open(req, timeout=timeout) as response:
+                result.set_result(response.read(limit))
+        except Exception as exc:
+            if not result.done():
+                result.set_exception(exc)
+        finally:
+            _model_reads.release()
+            finished.set()
+
+    try:
+        Thread(target=read, daemon=True, name="purchase-model-read").start()
+    except RuntimeError:
+        _model_reads.release()
+        raise
+    while not finished.wait(min(0.25, max(0, deadline - time.monotonic()))):
+        check()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("模型请求超过时限")
+    check()
+    return json.loads(result.result())
+
+
 def ask(key, task, fields):
     from .cancellation import check
     check()
@@ -86,10 +124,9 @@ def ask(key, task, fields):
             data=json.dumps(body).encode(),
             headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         )
-        with request.build_opener(NoRedirect()).open(req, timeout=20) as response:
-            raw = json.loads(response.read(65536))
-            usage = raw.get("usage") if isinstance(raw,dict) else None
-            answer = raw["choices"][0]
+        raw = read_model(req, 20, 65536)
+        usage = raw.get("usage") if isinstance(raw,dict) else None
+        answer = raw["choices"][0]
         data = json.loads(answer["message"]["content"])
         if not isinstance(data, dict) or answer.get("finish_reason") != "stop":
             raise ValueError

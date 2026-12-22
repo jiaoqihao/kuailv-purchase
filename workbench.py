@@ -13,9 +13,11 @@ from contextlib import closing
 from dataclasses import asdict
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
+from threading import Lock
 from pathlib import Path
 
-from purchase import android, advisor, cancellation
+from purchase import android, advisor, cancellation, model_key
 from purchase.agent.checkpoint import Settings, order_source, task
 from purchase.agent.model import Config, Model, DEFAULT_BUYER_PROMPT, PROMPT_LIMIT, buyer_prompt
 from purchase.autocart import CartWorkflow
@@ -43,6 +45,12 @@ class WorkbenchServer(HTTPServer):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+
+class HomeServer(ThreadingMixIn, WorkbenchServer):
+    """慢请求不阻塞进度和停止操作。旧版 Desk 的 SQLite 连接仍只在主线程使用。"""
+    daemon_threads = True
+    request_queue_size = 16
 
 
 DOWNLOADS = Path.home() / "Downloads"
@@ -200,12 +208,30 @@ class Home:
     def __init__(self, mode, adb, limit, order_only=None):
         self.token = secrets.token_urlsafe(24)
         self.mode = mode
-        self.api_key=advisor.environment_key() if mode=="interactive" else ""
+        self.api_key = ""
+        self.command_lock = Lock()
+        self.key_root = DATA
+        self.key_remembered = False
+        self.key_notice = ""
         self.limit = limit
         self.history=History(DATA,mode=="rehearsal")
         self.carts = ManualCarts(DATA) if mode == "interactive" else None
         self.settings = Settings(DATA) if self.carts else None
         self.model_config = Config.local(self.settings.read("model", {})) if self.carts else None
+        self.remember_supported = bool(self.model_config and self.model_config.provider == "deepseek"
+                                       and model_key.windows_supported())
+        if self.model_config and self.model_config.provider == "deepseek":
+            self.api_key = advisor.environment_key()
+            if self.remember_supported:
+                try:
+                    remembered = model_key.load(self.key_root)
+                    self.key_remembered = bool(remembered)
+                    if not self.api_key:
+                        self.api_key = remembered
+                    elif remembered:
+                        self.key_notice = "启动时优先使用环境变量中的密钥。"
+                except ValueError as error:
+                    self.key_notice = str(error)
         self.order_only=order_only
         def create_runner():
             selected = "direct" if mode == "interactive" else mode
@@ -224,6 +250,18 @@ class Home:
     def dispatch(self, action, data):
         if not isinstance(data,dict):
             raise ValueError("参数格式有误")
+        if action in {"status", "records", "stores", "candidates", "purchase-trace", "replay-screen",
+                      "stop-purchase", "pause-purchase"} or (action == "deepseek" and data.get("op") == "test"):
+            return self._dispatch(action, data)
+        # 互斥范围包括验票、提交本地事务和入队，不能把超时的点击排队到稍后执行。
+        if not self.command_lock.acquire(blocking=False):
+            raise ValueError("上一项操作正在处理，请等状态更新后再核对")
+        try:
+            return self._dispatch(action, data)
+        finally:
+            self.command_lock.release()
+
+    def _dispatch(self, action, data):
         if action == "buyer-prompt" and self.settings:
             prompt = buyer_prompt(data.get("prompt"), self.model_config.key(self.api_key) or "")
             self.settings.save("buyer_prompt", prompt)
@@ -274,8 +312,8 @@ class Home:
                 decide(db, source, data.get("ticket"), op, code, data.get("candidate"),
                        model=model, note=data.get("note", ""), trace=trace)
             action = "status"
-        if action == "stop-purchase" and self.carts:
-            self.scanner.stop_purchase(data.get("token"))
+        if action in {"stop-purchase", "pause-purchase"} and self.carts:
+            self.scanner.stop_purchase(data.get("token"), preserve=action == "pause-purchase")
             action = "status"
         if action == "withdraw-purchase" and self.carts:
             with self.scanner.lock:
@@ -288,6 +326,24 @@ class Home:
                     self.scanner.state.update(result="withdrawn",stage=0)
                 self.scanner.report(None, f"{order} · {msg}")
                 self.scanner.lock.notify_all()
+            action = "status"
+        if action in {"resume-build", "review-build"} and self.carts:
+            from purchase.snapshots import require_build
+            order, ticket = data.get("order"), data.get("ticket")
+            with self.scanner.lock:
+                if self.scanner.state["running"]:
+                    raise ValueError("请等当前任务结束，再处理保留的购物车")
+                if action == "resume-build":
+                    with closing(open_db(self.carts.path)) as db:
+                        current = require_build(db, order, ticket)
+                    if not current["today"]:
+                        raise ValueError("订单已跨日，请核实原单后转人工复查")
+                    return self.scanner.start(expected_auto=True, resume_build=(order, ticket))
+                self.carts.manual_review(order, ticket)
+                note = f"{order} · 已转人工复查，请核对快驴实际购物车，勿重复加购"
+                self.history.settle(order, 5, note, "awaiting_confirmation")
+                self.scanner.state.update(result="awaiting_confirmation")
+                self.scanner.report(5, note)
             action = "status"
         if action == "retry-purchase" and self.carts:
             order,archive = data.get("order"),data.get("archive")
@@ -305,31 +361,30 @@ class Home:
             with self.scanner.lock:
                 if self.scanner.control and self.scanner.control.order == order:
                     raise ValueError("本单正在收尾，请稍后再确认付款")
-            if self.carts.confirm(order, data.get("ticket")):
-                if action == "one-click-backfill":
-                    from purchase.agent.checkpoint import event, order_source
-                    with closing(open_db(self.carts.path)) as db:
-                        event(db, order_source(order), "一键回填申请", {"at": str(data.get("at", ""))[:40]})
+            if self.carts.confirm(order, data.get("ticket"), one_click=action == "one-click-backfill"):
                 self.scanner.queue_writeback(order)
             else:
                 with self.scanner.lock:
                     self.scanner.lock.notify_all()
             action = "status"
         if action in {"reread", "choose-receipts", "map-items", "approve-deal", "ship-deal",
-                      "query-shipment", "resume-deal", "auto-fill"} and self.carts:
-            from purchase.agent.recordbook import authorize, begin_reread
-            from purchase.agent.reconciliation import edit, approve
+                      "query-shipment", "resume-deal", "auto-fill", "auto-reconcile"} and self.carts:
+            from purchase.agent.recordbook import authorize, begin_reread, request_auto_fill
+            from purchase.agent.reconciliation import edit, approve, select_preview
             from purchase.agent.schemas import Phase
             from purchase.agent.settlement import request_shipping
             order, ticket = data.get("order"), data.get("ticket")
             version,digest = data.get("version"),data.get("digest")
             queued = False
+            if order in self.scanner.status().get("writebackOrders", ()):
+                raise ValueError("本单正在排队或处理中，请等结果更新，勿重复操作")
             with closing(open_db(self.carts.path)) as db:
                 if action=="reread":
                     begin_reread(db,order,ticket)
                     queued=True
                 elif action=="choose-receipts":
-                    edit(db,order,ticket,refs=data.get("references"))
+                    queued = select_preview(db, order, ticket, data.get("references"),
+                                            model_ready=bool(self.model_config.key(self.api_key)))
                 elif action=="map-items":
                     edit(db,order,ticket,edits=data.get("edits"),version=version)
                 elif action=="approve-deal":
@@ -342,8 +397,8 @@ class Home:
                     if stage!="cart_ready":
                         raise ValueError("处理结果待核实，请只读查询商龙")
                     queued=True
-                elif action=="auto-fill":
-                    authorize(db,order,ticket,{Phase.SELECT,Phase.DIFFERENCES,Phase.VERIFIED})
+                elif action in {"auto-fill", "auto-reconcile"}:
+                    request_auto_fill(db, order, ticket, preview=action == "auto-reconcile")
                     queued=True
                 else:
                     _,_,_,stage,_,_,_ = authorize(db,order,ticket,{Phase.UNKNOWN,Phase.WRITING})
@@ -357,11 +412,19 @@ class Home:
             status = dict(self.scanner.status(),configured=bool(self.api_key))
             if self.carts:
                 status["manualCarts"] = self.carts.pending()
+                busy = status.get("writebackOrders")
+                for cart in status["manualCarts"]:
+                    cart["processing"] = cart["order"] in busy if busy is not None else bool(status.get("running"))
+                    if not cart["processing"]:
+                        cart.pop("matching", None)
+                status["interruptedBuilds"] = [] if status.get("running") else self.carts.interrupted()
                 status["buyerPrompt"] = self.settings.read("buyer_prompt", DEFAULT_BUYER_PROMPT)
                 status["promptDefault"] = DEFAULT_BUYER_PROMPT
                 status["promptLimit"] = PROMPT_LIMIT
                 status["modelConfig"] = self.model_config.public()
                 status["modelReady"] = bool(self.model_config.key(self.api_key))
+                status.update(rememberSupported=self.remember_supported, keyRemembered=self.key_remembered,
+                              keyNotice=self.key_notice)
             return status
         if action == "stores" and self.mode == "interactive":
             path = private_dir() / "addresses.json"
@@ -387,12 +450,25 @@ class Home:
                 model = Model(self.model_config, self.model_config.key(key or self.api_key))
                 tested = model.test()
             elif op in ("save","clear"):
+                if self.model_config.provider != "deepseek":
+                    raise ValueError("兼容接口请单独配置 KUAILV_AGENT_API_KEY")
+                remember = data.get("remember", False)
+                if type(remember) is not bool or (remember and not self.remember_supported):
+                    raise ValueError("请核对本机加密保存选项")
                 with self.scanner.lock:
                     if self.scanner.state["running"] or self.scanner.state["scheduled"]:
                         raise ValueError("先关闭定时扫描并等待采购完成")
                     if op=="save" and not key:
                         raise ValueError("请填写 API Key")
-                    self.api_key=key if op=="save" else ""
+                    persist = op == "save" and remember
+                    if persist:
+                        model_key.save(self.key_root, key)
+                    elif self.key_remembered or self.key_notice or op == "clear":
+                        model_key.clear(self.key_root)
+                    self.api_key = key if op == "save" else ""
+                    self.key_remembered = persist
+                    self.key_notice = ("环境变量仍有密钥，下次启动会重新载入。"
+                                       if not persist and advisor.environment_key() else "")
             else:
                 raise ValueError("未知操作")
             result = self.dispatch("status", {})
@@ -414,6 +490,8 @@ class Home:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, *args):
         pass
 
@@ -448,11 +526,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请求大小异常")
             data = json.loads(self.rfile.read(length))
             result = self.server.desk.dispatch(self.path[1:], data)
-            self.send_body(result)
+            status = 200
         except (RuntimeError, ValueError) as error:
-            self.send_body({"error": str(error)}, 400)
+            result, status = {"error": str(error)}, 400
         except Exception:
-            self.send_body({"error": "本地读取失败，请检查文件是否完整以及手机连接状态"}, 400)
+            result, status = {"error": "本地读取失败，请检查文件是否完整以及手机连接状态"}, 400
+        try:
+            self.send_body(result, status)
+        except (ConnectionError, TimeoutError):
+            # 浏览器已断线，已执行的命令不得重放。
+            return
 
 
 def main():
@@ -487,7 +570,7 @@ def main():
         return
     if not (args.demo or args.review or args.file or args.html):
         mode = "rehearsal" if args.rehearsal else "production" if args.production else "interactive" if args.interactive else "cart"
-        with WorkbenchServer(("127.0.0.1", args.port), Handler) as http:
+        with HomeServer(("127.0.0.1", args.port), Handler) as http:
             http.desk = Home(mode, args.adb, args.max_total,args.order_only)
             try:
                 serve(http,args.no_browser)

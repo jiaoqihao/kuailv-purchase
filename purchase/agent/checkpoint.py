@@ -216,6 +216,14 @@ def transition(db, source, phase, message="", *, code=""):
     event(db, source, "状态", {"phase": phase, "message": message}, code)
 
 
+def confirmed_spans(db, source, code):
+    """每条已核实的正向写入只计一次，批量份数取前后差。撤回或不确定的写入不计入。"""
+    rows = db.execute("""SELECT data,after_qty-before_qty FROM agent_writes
+                         WHERE source=? AND code=? AND status='confirmed' AND after_qty>before_qty
+                         ORDER BY rowid""", (source, code))
+    return [(json.loads(raw)["card"], quantity) for raw, quantity in rows]
+
+
 def item_state(db, source, code):
     row = db.execute("SELECT phase,data FROM agent_items WHERE source=? AND code=?",
                      (source, code)).fetchone()

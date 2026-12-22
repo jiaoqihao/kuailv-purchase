@@ -4,6 +4,8 @@ import re
 
 from ..checkout import require
 from ..plan import CATEGORIES
+from ..product_rules import RICE, fixed_rice
+from .memory import repeat_choices
 
 QUERY = re.compile(r"[\u3400-\u9fff0-9A-Za-z·（）() /+×._-]{1,48}")
 
@@ -38,5 +40,20 @@ def understand(model, original, memory, *, retry=None, images=()):
     context = {"original": original, "memory": memory}
     if retry:
         context["retry"]=retry
-    return model.ask("intent", context, images=images, validate=parse,
-                     thinking=bool(retry or original.get("spec") or len(original["name"]) > 14), max_tokens=2800)
+    intent = model.ask("intent", context, images=images, validate=parse,
+                       thinking=bool(retry or original.get("spec") or len(original["name"]) > 14), max_tokens=2800)
+    if fixed_rice(original, {"org":original.get("organization")}):
+        return dict(intent, queries=list(RICE), fixed_products=list(RICE),
+                    notes="仅在原单两款25kg装中比价，依次查两款，优先可购低价。")
+    if "水芹" in original.get("name",""):
+        return dict(intent, queries=["水芹","水芹菜","本地水芹"], notes="只采购水芹，不使用小香芹、西芹等替代。")
+    history = repeat_choices(memory)
+    if history and not retry and not any(r.get("scope") == "人工长期偏好" for r in memory):
+        # 仅使用通过普通搜索词验证的短品名，不把商品文案直接当指令或重新套用历史单价。
+        product = history[0]["product"]
+        term = re.split(r"\d|[/(（【]|\s(?:普通|优质|精选)", product, maxsplit=1)[0]
+        term = re.sub(r"[^\u4e00-\u9fffA-Za-z]", "", term)[:14]
+        if len(term) >= 2 and query(term):
+            intent["queries"] = list(dict.fromkeys([term, *intent["queries"]]))[:5]
+            intent["repeat_query"] = term
+    return intent

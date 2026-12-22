@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from ..advisor import NoRedirect
+from ..advisor import read_model
 from .. import cancellation
 from ..device import Review
 from ..history import stamp
@@ -29,7 +29,8 @@ from .schemas import encode
 
 PROMPTS = Path(__file__).with_name("prompts")
 DEFAULT_BUYER_PROMPT = (
-    "优先匹配原单的用途、品牌和规格，选用量接近的包装。条件相近时，优先选「最近买过」的商品。\n"
+    "符合原单用途、品种和指定规格时，优先同店人工换购及真实买过的商品，再看快驴「最近买过」。"
+    "尽量买足原订量，按个订购可以按袋估算，注明依据并交人工核实。\n"
     "结合商品图片核对品种、外观和包装。客用餐优先优质款，员工餐优先普通款。"
 )
 PROMPT_LIMIT = 4000
@@ -131,8 +132,7 @@ def image_bytes(image):
 def _post(endpoint, key, payload, timeout):
     req = request.Request(endpoint, data=encode(payload).encode(),
                           headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-    with request.build_opener(NoRedirect()).open(req, timeout=timeout) as response:
-        return json.loads(response.read(2_000_000))
+    return read_model(req, timeout, 2_000_000)
 
 
 def _invalid(_):
@@ -165,6 +165,8 @@ class Model:
             raise Review("模型角色未授权")
         system = SYSTEM + "\n" + ((PROMPTS / (role + ".md")).read_text("utf-8")
                                   if role != "test" else '识别图片的纯色。只输出 {"color":"red|blue|green|yellow"}。')
+        if role in {"buyer", "recovery"}:
+            system += "\n" + (PROMPTS / "units.md").read_text("utf-8")
         if self.db is not None and role in {"intent", "buyer", "recovery", "reviewer", "reselect"}:
             # 每次决策重新读取，保存中的修改不影响已发出的请求。
             preference = buyer_prompt(get_setting(self.db, "buyer_prompt", DEFAULT_BUYER_PROMPT), self._key)

@@ -22,6 +22,10 @@ DISMISS = {"关闭", "我知道了", "暂不", "稍后再说", "暂不更新"}
 EDITOR = {"搜索", "搜索商品", "搜商品"}
 
 
+class StaleNavigation(Review):
+    """尚未执行手势，当前控件和原观察不再一致。"""
+
+
 @dataclass(frozen=True)
 class Button:
     kind: str
@@ -143,7 +147,13 @@ class Navigator:
     def fresh(self, seen):
         current = self.guard(self.device.capture())
         if not (_is_home(seen.frame) and _is_home(current)):
-            require(current.nodes == seen.frame.nodes, "页面已刷新，旧观察坐标失效")
+            # 列表动画可能短暂改变控件布局。只补读一次，前后台、门店及控件仍须逐一通过原校验。
+            if (current.nodes != seen.frame.nodes and seen.view["page"] in {"results", "spec", "detail"}
+                    and not is_cart(current) and not failed_search(current)):
+                self.device.settle()
+                current = self.guard(self.device.capture())
+            if current.nodes != seen.frame.nodes:
+                raise StaleNavigation("页面已刷新，旧观察坐标失效")
         return current
 
     def buttons(self, seen, visible):

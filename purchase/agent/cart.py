@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from decimal import Decimal
+from fractions import Fraction
 import json
 import re
 
 from ..cart_screen import (CartRow, CartView, _body, _END, _EMPTY, _quantity,
-                           _join_pages, _pack_price, is_cart)
+                           _join_pages, _pack_price, _without_cart_gifts, is_cart)
 from ..checkout import require
 from ..device import Review
 from ..history import stamp
@@ -35,6 +36,7 @@ def rows_from(data):
 
 def cart_rows(nodes):
     """支持列表内缺商户、横向步进器和卡片底部的自营标签。绝不从推荐区取货。"""
+    nodes = _without_cart_gifts(nodes)
     labels = [clean(n.text) for n in nodes]
     if set(labels) & {clean(v) for v in _EMPTY}:
         require(not any(MEASURE.fullmatch(v) for v in labels), "空车标记与商品冲突")
@@ -47,7 +49,10 @@ def cart_rows(nodes):
         specs = [k for k in range(start+1, i) if MEASURE.match(labels[k].replace(" ", ""))
                  and not re.search("以上|以下|满减|起送|限购|门店|配送|后付|已选|优惠", labels[k])
                  and not labels[k].startswith(("¥", "共"))]
-        require(count > 0 and len(specs) == 1, "购物车商品包装与数量无法唯一关联")
+        if count <= 0 or len(specs) != 1:
+            hints = "、".join(f"{labels[k-1][:24]} {labels[k][:20]}" for k in specs[:3])
+            raise Review(f"购物车商品包装与数量无法唯一关联（第 {len(rows)+1} 个数量框显示 {count}，"
+                         f"读到 {len(specs)} 个规格{('，请核对 ' + hints) if hints else ''}）")
         k = specs[0]
         name, spec = labels[k-1], labels[k]
         require(name and not any(t in name for t in ("…", "...", "售罄", "失效商品"))
@@ -76,12 +81,18 @@ def cart_rows(nodes):
     return rows
 
 
+def incomplete_cart(exc):
+    """只对商品区读取异常重试。不自动切换门店或绕过设备、地址校验。"""
+    return str(exc).startswith(("购物车商品包装", "没有读到购物车商品数量", "购物车尾部", "购物车底部",
+                                "购物车相邻", "恢复购物车顶部", "购物车商品名称不完整", "购物车供应商信息冲突",
+                                "购物车商品重名", "空车标记与商品冲突"))
+
+
 def read_cart(shop, *, switch=False):
     try:
         return _read_cart(shop, switch=switch)
     except Review as exc:
-        if not str(exc).startswith(("购物车商品包装", "没有读到", "购物车尾部", "购物车底部", "购物车相邻",
-                                    "恢复购物车顶部")):
+        if not incomplete_cart(exc):
             raise
         shop.device.settle()
         return _read_cart(shop, switch=False)
@@ -190,6 +201,8 @@ class OrderCart:
     def open(self):
         t = task(self.db, self.source)
         require(t and not t["takeover"] and not t["declared"], "本单已由人工接管，禁止再调整")
+        require(not self.db.execute("SELECT 1 FROM purchase_runs WHERE source=?", (self.source,)).fetchone(),
+                "本单已提交复查或付款，禁止重新加购")
         saved = self.db.execute("SELECT 1 FROM agent_carts WHERE source=?", (self.source,)).fetchone()
         view = read_cart(self.shop, switch=not saved)
         if not saved:
@@ -371,7 +384,7 @@ class ItemCart:
         from ..piece_counts import check_pieces
         pieces=check_pieces(self.line,card["title"],card["package"],card.get("piece_labels") or ())
         require(not pieces.conflict,pieces.conflict)
-        product = Product(card["title"], card["supplier"], card["package"], Decimal(choice["size"]),
+        product = Product(card["title"], card["supplier"], card["package"], Fraction(choice["size"]),
                           self.line["unit"], Decimal(choice["pack_price"]), quality=card["quality"])
         c = self.order
         replacement = item_state(c.db,c.source,self.code).get("replacement")
@@ -385,7 +398,7 @@ class ItemCart:
         for p in parts:
             prior = c.all_cards[self.code][p["sku"]]
             packs.append(Pack(Product(prior["title"], prior["supplier"], prior["package"],
-                        Decimal(p["size"]), self.line["unit"], Decimal(p["pack_price"]),
+                        Fraction(p["size"]), self.line["unit"], Decimal(p["pack_price"]),
                         quality=prior["quality"]), p["count"]))
         bundle = Bundle(tuple(packs) + (Pack(product, choice.get("target_count", choice["count"])),))
         previous = c.ledger.get(self.key)
@@ -403,6 +416,8 @@ class ItemCart:
             c.db.execute("UPDATE agent_tasks SET updated=? WHERE source=?", (stamp(), c.source))
             t = task(c.db, c.source)
             require(not t["takeover"] and not t["declared"], "人工已接管，本单禁止调整")
+            require(not c.db.execute("SELECT 1 FROM purchase_runs WHERE source=?", (c.source,)).fetchone(),
+                    "本单已提交复查或付款，禁止重新加购")
             require(not c.db.execute("""SELECT 1 FROM agent_writes WHERE source=?
                      AND status IN ('intent','unknown')""", (c.source,)).fetchone(), "本单上次点击未核实")
             c.db.execute("INSERT INTO agent_writes VALUES(?,?,?,?,?,?,?,?,?)", (
@@ -422,7 +437,7 @@ class ItemCart:
         require(count < choice["count"], "已达到计划数量，不再加购")
         # 购物车续购仍逐份处理；搜索页在同一已核实按钮连续点击，最后统一核验。
         batch_count = (min(10, choice["count"] - count)
-                       if not cart_button and getattr(h, "batch_enabled", False) else 1)
+                       if not cart_button and not choice.get("estimated") and getattr(h, "batch_enabled", False) else 1)
         limit = (card.get("stock_evidence") or {}).get("limit", choice.get("stock_limit"))
         require(not limit or count + batch_count <= limit, "批量数量超过当前可购上限")
         self._reserve(card, choice, op, count, batch_count=batch_count)
@@ -502,7 +517,7 @@ class ItemCart:
                 state = c.ledger.get(self.key)
                 require(state and state.confirmed == {sku(card): qty} and not state.pending, "原确认数量变化")
                 bundle = Bundle((Pack(Product(card["title"], card["supplier"], card["package"],
-                    Decimal(self.catalog.selected["size"]), self.line["unit"], Decimal(card["sale_price"])), after),))
+                    Fraction(self.catalog.selected["size"]), self.line["unit"], Decimal(card["sale_price"])), after),))
                 c.db.execute("""UPDATE cart_progress SET confirmed=?, target=?,signature=?,revision=revision+1
                     WHERE source=?""", (encode(bundle.quantities), encode(bundle.quantities), bundle.signature, self.key))
                 c.db.execute("UPDATE agent_writes SET status='reversed' WHERE id=?", (last[0],))

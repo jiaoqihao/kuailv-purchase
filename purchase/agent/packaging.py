@@ -83,6 +83,12 @@ def parse_package(raw):
     text = re.sub(r"\((\d+(?:\.\d+)?"+UNIT+r")(?:装)?\)$", r"/\1", text)
     parts = text.split("/")
     require(1 <= len(parts) <= 5 and all(parts), "无法确认包装层级")
+    # 单一明确重量的“/根”表示每个销售份为一根，沿用“/1根”的计量校验。
+    # 组合装、近似重量及多层包装不能据此推断根数。
+    if len(parts) == 2 and parts[1] == "根" and not single and not _unit(raw).startswith("约"):
+        weight = MEASURE.fullmatch(parts[0])
+        if weight and weight[2] in WEIGHTS:
+            parts[1] = "1根"
     outer = ""
     parallels = []
     for part in parts[1:]:

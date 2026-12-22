@@ -10,9 +10,12 @@ from ..device import Review
 from ..history import stamp
 from ..plan import number
 from ..piece_counts import check_pieces
+from ..product_rules import RICE, fixed_rice, rice_name, title_issue
 from .checkpoint import event
+from .memory import repeat_match
 from .packaging import CONTAINERS, MEASURE, WEIGHTS, decimal, nstr, parse_package, supplied
 from .schemas import encode
+from .unit_bridge import carton_size, piece_count, single_bag, single_weight, size_text
 
 DIFFERENCES = {"完全符合", "同品异名", "数量偏差", "品牌替代", "品种替代", "等级变化", "包装替代", "信息不足"}
 
@@ -45,15 +48,51 @@ def nearest(demand, size):
     return min((lower, lower + 1), key=lambda n: (abs(n - ratio), -n))
 
 
-def quote(line, card):
+class EstimateNeeded(Review):
+    """已核实的销售包装缺内装个数。模型可补充每份估算，价格和份数仍由程序核算。"""
+
+
+def _planned_size(line, card, pack, store, previous, estimate):
+    carton = carton_size(pack, line, store, card["title"])
+    if carton:
+        return *carton, False, True
+    if line["unit"] == "个" and single_bag(pack):
+        labels = card.get("piece_labels") or ()
+        stated = piece_count(pack, card["title"], labels, planning=True)
+        if stated:
+            return *stated, "估算" in stated[1], False
+        require(not any(re.search(r"\d\s*个", v) for v in [card["title"], *labels]),
+                "标注的件数有范围或条件，请先核实每袋个数")
+        if previous and previous.get("unit") == "个" and re.fullmatch(r"[1-9]\d{0,5}", previous.get("size", "")):
+            n = previous["size"]
+            return Fraction(n), f"根据同店同款上次实购估算每袋{n}个，请核实本次内装", True, False
+        require(single_weight(pack), "单袋未列净重或个数，请查看详情核实内装")
+        if estimate is None:
+            raise EstimateNeeded("可按同款单个大小与包装重量估算每袋个数")
+        require(isinstance(estimate, str) and re.fullmatch(r"[1-9][0-9]{0,5}", estimate),
+                "每袋估算个数须为正整数")
+        return Fraction(estimate), f"模型估算每袋约{estimate}个，请核实本次内装", True, False
+    return *supplied(pack, line, 1, planning=True), False, False
+
+
+def quote(line, card, *, store=None, memory=(), estimate=None):
     require(card.get("stock") == "available", "商品未在售")
+    store = store or {}
+    issue = title_issue(line, card["title"], store)
+    require(not issue, issue)
     pack = parse_package(card["package"])
     pack, title_warning = title_unit_weight(pack, card.get("title"))
-    size, warning = supplied(pack, line, 1, planning=True)
+    if fixed_rice(line, store):
+        require(single_weight(pack) and pack.convert("kg") == 25, "指定款大米只采购每袋25kg")
+    previous = repeat_match(memory, card)
+    price = Decimal(card["sale_price"])
+    require(price.is_finite() and price > 0 and price.as_tuple().exponent >= -2, "无效包价")
+    size, warning, estimated, carton = _planned_size(line, card, pack, store, previous, estimate)
+    require(estimate is None or estimated and warning.startswith("模型估算"), "不得用模型估算覆盖已核实的包装")
     pieces = check_pieces(line,card["title"],card["package"],card.get("piece_labels") or ())
     require(not pieces.conflict,pieces.conflict)
     warning = " ".join(text for text in (warning,title_warning,pieces.warning) if text)
-    if line["unit"] in CONTAINERS:
+    if line["unit"] in CONTAINERS and not carton:
         specific = {Fraction(n)*WEIGHTS[u] for n, u in MEASURE.findall(
             (line.get("spec") or line.get("name", "")).lower().replace(" ", "")) if u in WEIGHTS}
         if len(specific) == 1 and WEIGHTS.keys() & pack.amounts.keys():
@@ -62,9 +101,7 @@ def quote(line, card):
             require(requested * 4/5 <= actual_size <= requested * 6/5,
                     "每包装净含量与原单指定规格相差超过20%，请确认替代关系")
     demand = Fraction(line["qty"])
-    price = Decimal(card["sale_price"])
-    require(demand > 0 and size > 0 and price.is_finite() and price > 0 and price.as_tuple().exponent >= -2,
-            "无效数量或包价")
+    require(demand > 0 and size > 0, "无效数量")
     count = nearest(demand, size)
     require(count <= 9999, "销售份数超出范围")
     promotion = card.get("promotion", "")
@@ -79,10 +116,14 @@ def quote(line, card):
         warning=(warning+" " if warning else "")+f"库存仅可购 {count} 份，需另选其他商品补足"
     actual = size * count
     deviation = actual - demand
+    if estimated:
+        require(estimate is None or count == 1, "仅凭模型推测时先选一份能接近需求的包装，多份请核实每袋个数")
+        require(abs(deviation)*5 <= demand and count == target_count,
+                "估算用量偏差超过20%或库存不足，请换用其他包装")
     total = price * count
     rate = total / decimal(actual)
-    return dict(candidate_id=card["candidate_id"], title=card["title"], supplier=card["supplier"],
-                package=card["package"], pack_price=number(price), count=count, size=nstr(size),
+    result = dict(candidate_id=card["candidate_id"], title=card["title"], supplier=card["supplier"],
+                package=card["package"], pack_price=number(price), count=count, size=size_text(size),
                 actual=nstr(actual), unit=line["unit"], ordered=line["qty"], delta=nstr(deviation),
                 delta_percent=number((decimal(deviation)*100/decimal(demand)).quantize(Decimal("0.01"),
                                      rounding=ROUND_HALF_UP)), within=abs(deviation)*5 <= demand,
@@ -91,13 +132,26 @@ def quote(line, card):
                 detail_screen=(card.get("detail") or {}).get("screen",""),
                 purchase_label=card.get("purchase_label",""), appearance=card.get("appearance",""),
                 target_count=target_count, stock_limit=limit, shortage=count<target_count)
+    if estimated:
+        result["estimated"] = True
+    if previous:
+        result["repeat_source"] = "同店人工换购" if previous["corrected"] else "同店已成交"
+    elif result["purchase_label"] == "最近买过":
+        result["repeat_source"] = "快驴最近买过"
+    return result
 
 
-def calculate(line, cards):
+def calculate(line, cards, *, store=None, memory=(), estimates=None):
     quotes, failures = [], {}
     for card in cards:
         try:
-            quotes.append(quote(line, card))
+            quotes.append(quote(line, card, store=store, memory=memory))
+        except EstimateNeeded as exc:
+            if estimates is None:
+                failures[card["candidate_id"]] = str(exc)
+            else:
+                estimates.append(dict(candidate_id=card["candidate_id"], title=card["title"],
+                                      package=card["package"], pack_price=card["sale_price"], hint=str(exc)))
         except (Review, ValueError) as exc:
             failures[card["candidate_id"]] = str(exc)
     if quotes:
@@ -108,23 +162,53 @@ def calculate(line, cards):
             if any(Decimal(q["delta"]) > 0 for q in acceptable):
                 acceptable = [q for q in acceptable if Decimal(q["delta"]) >= 0]
         best = min(Decimal(q["total"]) for q in acceptable)
+        fixed = fixed_rice(line, store or {})
+        if fixed:
+            full = [q for q in quotes if not q["shortage"]]
+            cheapest = min(Decimal(q["pack_price"]) for q in full or quotes)
         for q in quotes:
             q["difference_to_lowest"] = number(Decimal(q["total"]) - best)
             q["quantity_preferred"] = q in acceptable
             q["blocked"] = ("实配超过需求的两倍，请展开其他规格或继续搜索小包装"
                             if Decimal(q["actual"]) > 2*Decimal(q["ordered"]) else "")
+            if fixed and (Decimal(q["pack_price"]) > cheapest or full and q["shortage"]):
+                q["blocked"] = "指定款大米有足量更优报价，请优先选择实时报价较低的25kg装"
+        # 只对同名、同供货商、有货的可比报价比较缺口，避免为省总价漏掉一斤。
+        exact = {(q["title"], q["supplier"]) for q in quotes if q["delta"] == "0"
+                 and not q.get("estimated") and not q["blocked"] and not q["shortage"]}
+        for q in quotes:
+            if q["delta"] != "0" and (q["title"],q["supplier"]) in exact and not q["shortage"]:
+                q["quantity_preferred"] = False
+        ranks = {"同店人工换购":1, "同店已成交":2, "快驴最近买过":3}
+        quotes.sort(key=lambda q: (bool(q["blocked"]), not q["quantity_preferred"], q["shortage"],
+                                   ranks.get(q.get("repeat_source"), 4), q["delta"] != "0"))
     return quotes, failures
 
 
 def compare(catalog):
+    estimates = []
     catalog.quotes, failures = calculate(catalog.line, [
-        c for k, c in catalog.cards.items() if k not in catalog.blocked])
+        c for k, c in catalog.cards.items() if k not in catalog.blocked],
+        store=getattr(catalog, "store", None), memory=getattr(catalog, "memory", ()), estimates=estimates)
+    catalog.estimate_options = [q for q in estimates if q["candidate_id"] in catalog.visible
+                                and not catalog.locked_id and not catalog.filled]
+    # 已加购的估算商品若重新报价，需保持原计划的包装、数量和包价。
+    selected = catalog.selected or {}
+    key = catalog.locked_id
+    if key and key == selected.get("candidate_id") and (selected.get("estimated") or
+                                                       catalog.line.get("unit") == "个"):
+        for q in catalog.quotes:
+            if q["candidate_id"] == key and any(q[k] != selected.get(k) for k in
+                    ("title", "package", "size", "count", "pack_price")):
+                q["blocked"] = "当前包装或报价与已加购的计划不符，请核实购物车"
     if getattr(catalog, "filled", None):
         for q in catalog.quotes:
             if Decimal(q["actual"]) > Decimal(q["ordered"]) * Decimal("1.2"):
                 q["blocked"] = "分批补购超出缺口20%，请尝试更小包装"
     catalog.quoted = True
     result = {"quotes": catalog.quotes, "excluded": failures}
+    if catalog.estimate_options:
+        result["estimate_options"] = catalog.estimate_options
     with catalog.db:
         event(catalog.db, catalog.source, "比价", result, catalog.code)
     return result
@@ -135,6 +219,12 @@ def explore(catalog,queries,seen_specs,opened_specs,max_queries):
     result = catalog.compare()
     result["checked_queries"] = sorted(queries)
     result["opened_specs"] = sorted(opened_specs)
+    if fixed_rice(catalog.line, getattr(catalog, "store", {})) and not catalog.locked_id:
+        found = {rice_name(q["title"]) for q in result["quotes"]}
+        missing = [n for n in RICE if n not in found and n not in queries]
+        if missing:
+            for q in result["quotes"]:
+                q["blocked"] = "先核实另一款指定米的价格，请搜索" + missing[0]
     for q in result["quotes"]:
         if q.get("blocked") or q["within"] or q["shortage"] or catalog.locked_id:
             continue
@@ -157,6 +247,16 @@ def choose(catalog, args):
     require(catalog.quoted, "选品前请先观察当前报价")
     key = args["candidate_id"]
     choices = [q for q in catalog.quotes if q["candidate_id"] == key and q["count"] == args["count"]]
+    if any(q["candidate_id"] == key for q in getattr(catalog, "estimate_options", [])):
+        require("estimated_size" in args, "请在 selection.estimated_size 填写估算每袋个数的正整数字符串")
+    if "estimated_size" in args:
+        require(not catalog.locked_id and key in catalog.visible and
+                any(q["candidate_id"] == key for q in getattr(catalog,"estimate_options",[])),
+                "只能对本屏待估算的单袋商品估算")
+        q = quote(catalog.line, catalog.visible[key], store=catalog.store, memory=catalog.memory,
+                  estimate=args["estimated_size"])
+        require(q["count"] == args["count"], f"按估算应购买{q['count']}份，请核对销售份数")
+        choices = [dict(q, blocked="", quantity_preferred=False, difference_to_lowest=None)]
     require(len(choices) == 1 and key not in catalog.blocked, "候选或份数不在已计算报价中")
     require(not choices[0].get("blocked"), choices[0].get("blocked", "报价不可用"))
     require(args["difference"] in DIFFERENCES and args["reason"].strip(), "选择需说明理由和差异")
@@ -165,6 +265,8 @@ def choose(catalog, args):
     choice = dict(choices[0], reason=args["reason"], difference=args["difference"],
                   visual=args.get("visual",""), photos=getattr(catalog,"photo_index",[]),
                   observation_id=catalog.cards[key]["observation_id"])
+    if choice.get("estimated"):
+        choice["difference"] = "包装替代"
     with catalog.db:
         catalog.db.execute("INSERT INTO agent_decisions VALUES(NULL,?,?,?,?)",
                            (catalog.source, catalog.code, stamp(), encode(choice)))

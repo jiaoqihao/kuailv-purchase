@@ -68,10 +68,15 @@ def linked_details(trace, code, card):
             event='本页按钮' AND json_extract(data,'$.observation_id')=?""",(source,code,start)).fetchall()
         if clicks!=1 or len(entries)!=1:
             continue
-        buttons=json.loads(entries[0][0])["buttons"]
+        entry=json.loads(entries[0][0])
+        buttons=entry["buttons"]
+        # 尚缺内装个数时可能无法形成报价和加号。此时必须已在原列表核实唯一规格、
+        # 相同候选号及同一标题按钮，且返回页仍须独立取得实际可购报价。
+        source_id=entry.get("detail_sources",{}).get(str(button))
         if (sum(b["label"]==label for b in buttons)!=1 or
                 not any(b["id"]==button and b["label"]==label for b in buttons) or
-                not any(b.get("candidate_id")==card["candidate_id"] for b in buttons)):
+                not (source_id==card["candidate_id"] or
+                     any(b.get("candidate_id")==card["candidate_id"] for b in buttons))):
             continue
         parts=package_text([n[1] for n in detail["nodes"]],card)
         if not parts:

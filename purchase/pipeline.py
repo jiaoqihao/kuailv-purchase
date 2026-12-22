@@ -121,6 +121,8 @@ class Pipeline:
 
     def paid_job(self, order, report):
         from .agent.settlement import run_paid
+        if getattr(self.phone, "_abandoned", False) is True:
+            self.phone = None
         try:
             result, message = run_paid(self,order,report)
         except Exception as exc:
@@ -145,6 +147,12 @@ class Pipeline:
         control = cancellation.current()
         retry = control.retry if control else None
         skipped_orders = cancellation.blocked(self.db)
+        if control and control.resume_build:
+            target, ticket = control.resume_build
+            require(self.mode == "direct" and not manual and not retry, "请开启自动采购后恢复本单")
+            current = snapshots.require_build(self.db, target, ticket)
+            require(current["today"] and target in groups, "今日未处理订单中没有原单，未恢复加购")
+            groups = {target: groups[target]}
         if retry:
             target, archive = retry
             require(self.mode == "direct" and skipped_orders.get(target) == archive,
@@ -168,7 +176,8 @@ class Pipeline:
         engines = {key: checkpoint.bound_engine(self.db, checkpoint.order_source(key),
                    self.purchase_engine) if self.mode == "direct" else "program" for key in groups}
         pending_modes = dict(self.db.execute(
-            "SELECT order_id,json_extract(payload,'$.doc.basis') FROM manual_carts WHERE confirmed IS NULL"
+            """SELECT order_id,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.doc.basis') END
+               FROM manual_carts WHERE confirmed IS NULL"""
         )) if self.mode == "direct" else {}
         batch = self.history.begin(groups, {
             key: ("人工采购" if pending_modes.get(key, "demand" if manual else "cart") == "demand"
@@ -307,6 +316,8 @@ class Pipeline:
                     note = progress_task.get("phase", Phase.PAYMENT)
                     if doc["basis"] == "demand":
                         msg = f"已读取 {len(lines)} 项采购需求 · {note}，按成交订单对账"
+                    elif doc["total"] is None:
+                        msg = f"{order} · 购物车未核实，请在清单中人工复查"
                     else:
                         msg = f"采购建议合计 {doc['total']} 元 · {note}，按成交订单对账"
                     update(order, 5, msg, "awaiting_confirmation")
@@ -339,6 +350,10 @@ class Pipeline:
             return "review", f"已处理 {completed} 单，需核对 {len(issues)} 单。{issues[0]}"
         if self.mode == "direct":
             if awaiting:
+                unverified = [order for order, source in awaiting.items()
+                              if (checkpoint.task(self.db, source) or {}).get("phase") == Phase.REVIEW]
+                if unverified:
+                    return "awaiting_confirmation", f"{'、'.join(unverified)} 等待人工复查，请先核对快驴购物车"
                 return "awaiting_confirmation", f"已发货 {completed} 单，{len(awaiting)} 单等待确认付款，跳过 {skipped} 单"
             return "done", f"已按成交订单回填并核实发货 {completed} 单，跳过 {skipped} 单"
         if self.mode == "cart":
@@ -353,6 +368,15 @@ class Pipeline:
             self.history.update(batch,waiting,None,"本次扫描已停止，未执行","skipped")
         if focused:
             self.workflow.invalidate()
+            if cancellation.current().preserve:
+                if snapshots.building_order(self.db, store["app"]) == order:
+                    note = "已暂停，保留加购进度。请先核对快驴，可恢复本单或转人工核车"
+                elif snapshots.pending_order(self.db, store["app"]) == order:
+                    note = "已保留本单清单，请先核对快驴和付款状态"
+                else:
+                    note = "已暂停，尚未登记加购。请先核对手机，再重新扫描"
+                self.history.update(batch, order, None, note, "review")
+                return "paused", f"{order} · {note}"
             message = cancellation.withdraw(self.root,order,running=(store,lines))
             return "withdrawn", f"{order} · {message}"
         self.history.update(batch,order,None,"本次扫描已停止，原单保留","skipped")

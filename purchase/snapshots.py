@@ -128,6 +128,38 @@ def load_document(db, source, store, order, day, lines):
     return doc
 
 
+def interrupted_builds(db):
+    """只列出仍由本单持有、尚未发布或声明付款的购物车。扫描期间由工作台隐藏。"""
+    from .agent.schemas import Phase
+    rows = db.execute("""SELECT b.order_id,b.store,t.engine,t.phase,t.updated,t.message,t.signature,t.version,
+                        t.source,(SELECT MAX(id) FROM agent_events e WHERE e.source=t.source),
+                        json_extract(t.original,'$.lines[0].order_date')
+                        FROM cart_builds b JOIN agent_tasks t
+                          ON t.source=b.source AND t.store=b.store AND t.order_id=b.order_id
+                        WHERE t.declared IS NULL AND t.takeover=0
+                          AND NOT EXISTS(SELECT 1 FROM manual_carts m WHERE m.source=t.source
+                            OR (m.store=t.store AND m.confirmed IS NULL))
+                          AND NOT EXISTS(SELECT 1 FROM purchase_runs r WHERE r.source=t.source)
+                          AND NOT EXISTS(SELECT 1 FROM withdrawn_purchases w
+                            WHERE w.order_id=t.order_id AND w.active=1)
+                          AND json_valid(t.original)
+                        ORDER BY t.updated""")
+    for order, store, engine, phase, updated, message, sig, version, source, event, day in rows:
+        if source != checkpoint.order_source(order) or phase not in {
+                Phase.QUEUED, Phase.INTENT, Phase.SEARCH, Phase.CANDIDATES, Phase.COMPARE,
+                Phase.ADD, Phase.AUDIT, Phase.PAUSE}:
+            continue
+        yield dict(order=order, store=store, engine=engine, phase=phase, updated=updated,
+                   message=message, today=isinstance(day, str) and day[:10] == stamp()[:10],
+                   ticket=fingerprint([source, store, sig, version, event]))
+
+
+def require_build(db, order, ticket):
+    current = next((r for r in interrupted_builds(db) if r["order"] == order), None)
+    require(current and ticket == current["ticket"], "加购进度已变化，请刷新核对")
+    return current
+
+
 class ManualCarts:
     """工作台使用独立连接，扫描线程回填期间也可以查看和确认。"""
 
@@ -160,6 +192,21 @@ class ManualCarts:
                     WHERE source=? AND event='人工付款声明'""",(declared,source))
                 checkpoint.transition(db,source,Phase.PAUSE,"已保留旧版付款声明，请重新读取实际购买记录")
 
+    def interrupted(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return list(interrupted_builds(db))
+
+    def manual_review(self, order, ticket):
+        from .agent.audit import publish_cart_review
+        from .autocart import device_lock
+        with device_lock(self.path.parent / "scan-lock.sqlite3"), closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            require_build(db, order, ticket)
+            source = checkpoint.order_source(order)
+            original = checkpoint.task(db, source)["original"]
+            publish_cart_review(db, source, original["store"], original["lines"],
+                                "加购中断，已按要求停止本单自动加购", manual=True)
+
     def pending(self):
         from .agent.settlement import panel
         with closing(sqlite3.connect(self.path)) as db:
@@ -168,27 +215,36 @@ class ManualCarts:
                                  WHERE m.confirmed IS NULL ORDER BY m.created""")
             result = []
             for order, store, ticket, payload, created, stage in rows:
-                saved = json.loads(payload)
-                source = checkpoint.order_source(order)
-                t = checkpoint.task(db, source) or {}
-                manual = saved["doc"].get("basis") == "demand"
-                result.append(dict(order=order, store=store, ticket=ticket, created=created,
-                                   canWithdraw=stage=="cart_ready" and not t.get("declared") and not saved.get("legacy"),
-                                   demandOnly=manual, demand=saved["original"] if manual else [],
-                                   engine=checkpoint.bound_engine(db, source, "program"),
-                                   legacy=saved.get("legacy", False) or stage == "cart_shipped",
-                                   packs=saved["packs"], total=saved["doc"]["total"],
-                                   phase=t.get("phase", "等待人工付款"), message=t.get("message", ""),
-                                   reviews=list(saved.get("reviews", {}).values()), takeover=bool(t.get("takeover")),
-                                   differences=saved.get("differences", {}), checkedExtra=saved.get("checkedExtra", False),
-                                   reviewNote=saved.get("reviewNote", ""), **panel(db, t, saved, stage)))
+                try:
+                    saved = json.loads(payload)
+                    source = checkpoint.order_source(order)
+                    t = checkpoint.task(db, source) or {}
+                    require(stage and isinstance(saved, dict) and isinstance(saved.get("doc"), dict)
+                            and saved["doc"].get("order") == order
+                            and isinstance(saved.get("packs"), list)
+                            and isinstance(saved.get("reviews", {}), dict), "快照不完整")
+                    manual = saved["doc"].get("basis") == "demand"
+                    result.append(dict(order=order, store=store, ticket=ticket, created=created,
+                                       canWithdraw=stage=="cart_ready" and not t.get("declared") and not saved.get("legacy"),
+                                       demandOnly=manual, demand=saved["original"] if manual else [],
+                                       engine=checkpoint.bound_engine(db, source, "program"),
+                                       legacy=saved.get("legacy", False) or stage == "cart_shipped",
+                                       packs=saved["packs"], total=saved["doc"]["total"],
+                                       phase=t.get("phase", "等待人工付款"), message=t.get("message", ""),
+                                       reviews=list(saved.get("reviews", {}).values()), takeover=bool(t.get("takeover")),
+                                       differences=saved.get("differences", {}), checkedExtra=saved.get("checkedExtra", False),
+                                       reviewNote=saved.get("reviewNote", ""), **panel(db, t, saved, stage)))
+                except (ValueError, RuntimeError, KeyError, TypeError, IndexError, ArithmeticError, AttributeError):
+                    # 单笔损坏的快照不可降级为普通待付单，也不应遮住其他订单。
+                    result.append(dict(order=order, store=store, created=created,
+                                       readError="本单记录不完整或校验失败，已锁定操作。请核对快驴和商龙记录，勿重复付款或发货。"))
             return result
 
-    def confirm(self, order, ticket):
+    def confirm(self, order, ticket, *, one_click=False):
         from .agent.recordbook import declare
         with closing(sqlite3.connect(self.path)) as db:
             try:
-                return declare(db,order,ticket)
+                return declare(db, order, ticket, one_click=one_click)
             except RuntimeError as exc:
                 raise ValueError(str(exc)) from exc
 

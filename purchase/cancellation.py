@@ -18,17 +18,22 @@ _active = ContextVar("purchase_control", default=None)
 
 
 class Control:
-    def __init__(self, retry=None):
+    def __init__(self, retry=None, *, resume_build=None):
         self.lock = RLock()
         self.token = secrets.token_urlsafe(24)
         self.order = ""
         self.requested = False
+        self.preserve = False
         self.retry = retry
+        self.resume_build = resume_build
 
-    def stop(self, token):
+    def stop(self, token, *, preserve=False):
         with self.lock:
             if not token or token != self.token or self.requested:
                 raise ValueError("本次采购已变化，请刷新后核对")
+            if preserve and not self.order:
+                raise ValueError("没有正在加购的订单，请刷新后核对")
+            self.preserve = preserve
             self.requested = True
 
     def focus(self, order):

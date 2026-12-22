@@ -67,6 +67,10 @@ def _executable(adb: str | None) -> str:
     raise RuntimeError("未找到 adb，请将 Android SDK 平台工具放到项目的 tools/platform-tools 目录或加入 PATH。")
 
 
+class TransportInterrupted(RuntimeError):
+    """ADB 短时离线。调用方只可重读页面，不可重放输入命令。"""
+
+
 def _read(executable: str, *args: str) -> bytes:
     # 不透传原始输出和异常，避免错误日志泄露设备序列号或当前窗口文字。
     # Capture to temp files instead of pipes: on Windows the long-lived adb server can inherit pipe
@@ -83,7 +87,7 @@ def _read(executable: str, *args: str) -> bytes:
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except subprocess.TimeoutExpired:
-                raise RuntimeError("读取手机超时，请保持手机解锁且页面静止后重试。") from None
+                raise RuntimeError("手机连接超时，请检查 USB 和快驴前台，先核对当前页面再继续。") from None
             except OSError:
                 raise RuntimeError("无法启动 adb，请检查平台工具路径和运行权限。") from None
             out.seek(0); stdout = out.read()
@@ -102,6 +106,9 @@ def _read(executable: str, *args: str) -> bytes:
             raise RuntimeError("检测到多台 USB 设备，请只保留目标手机连接。")
         if b"unauthorized" in stderr:
             raise RuntimeError("请解锁手机并在手机端允许本机 USB 调试。")
+        if any(reason in stderr.lower() for reason in
+               (b"device offline", b"connection reset", b"transport error", b"error: closed")):
+            raise TransportInterrupted("手机连接中断，请检查 USB 并解锁手机，返回快驴后重试。")
         raise RuntimeError("adb 读取失败，请检查手机连接、USB 调试授权及页面状态。")
     return stdout
 

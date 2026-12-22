@@ -11,13 +11,16 @@ import re
 from ..checkout import require
 from ..device import Review
 from ..history import stamp
+from ..piece_counts import compact
 from ..plan import fingerprint, number
 from .checkpoint import task, event, transition
 from .identity import norm, same_title
 from .packaging import parse_package, supplied, nstr, decimal, WEIGHTS
+from .unit_bridge import carton_size, piece_count, size_text
+from .receipt_matching import apply_mapping, order_matches, pending, safe_suggestion
 from .receipts import amount, receipt_hash
 from .recordbook import (authorize, choose_receipts, load_receipts, protect_original, rotate, saved_cart,
-                         selectable, verify_screens)
+                         selectable, verify_screens, mark_preview)
 from .schemas import Phase, encode
 
 
@@ -35,8 +38,25 @@ def quantity(value):
     return Fraction(value)
 
 
-def mapped_size(item,line,equivalent):
+def mapped_size(item, line, equivalent, *, store=None, pieces=None):
     pack = parse_package(item["spec"])
+    if line["unit"] == "个" and "个" not in pack.amounts and pieces is None:
+        stated = piece_count(pack, item["name"])
+        if stated:
+            return stated
+    if pieces is not None:
+        # 人工个数仅对本次成交的单袋生效，不覆盖凭据明示的个数或组合装。
+        require(isinstance(pieces, str) and re.fullmatch(r"[1-9][0-9]{0,5}", pieces),
+                "请填写已核实的每袋个数，须为正整数")
+        require(line["unit"] == "个" and re.fullmatch(
+            r"(?:[0-9]+(?:\.[0-9]+)?(?:kg|g|克|千克|公斤|斤)(?:/袋|/包)?|1[袋包])", compact(item["spec"]).lower())
+            and not re.search(r"[0-9]个", re.sub(r"约[0-9]+个","",compact(item["name"]))),
+            "请核对实购包装，不能覆盖已标明的个数")
+        unit = pack.outer or next((u for u in ("袋", "包") if u in pack.amounts), "份")
+        return Fraction(int(pieces)), f"人工核实每{unit}{pieces}个"
+    carton = carton_size(pack, line, store or {}, item["name"])
+    if carton:
+        return carton
     try:
         return supplied(pack,line,1)
     except Review:
@@ -130,6 +150,17 @@ def reconcile(t, saved, receipts, edits=None):
             supplied_edit = edits.get(key,{})
             require(isinstance(supplied_edit,dict) and set(supplied_edit) <= {"net","allocations","exclude"},
                     "只能更改商品归属和有证据的优惠分配")
+            # 保留原凭据行号和件数，赠品不参与归属、优惠分摊或商龙单价计算。
+            if item.get("gift"):
+                require(item["gift"] is True and amount(item["listed"]) == amount(item["net"]) == 0,
+                        "赠品金额异常，请核对成交凭据")
+                fixed = dict(exclude=True, allocations=[])
+                require(key not in edits or (supplied_edit == fixed and supplied_edit["exclude"] is True),
+                        "零元赠品不能改价或分配到采购品项")
+                changes[key] = fixed
+                purchase.append(dict(key=key, ref=ref, item=item, net="0", needsAllocation=False,
+                                     changes=["零元赠品，不计入采购数量和金额"], mapped=fixed, suggested=""))
+                continue
             original = amount(item["net"]) if item["net"] is not None else None
             raw = supplied_edit.get("net",item["net"])
             net = amount(raw) if raw not in {None,""} else None
@@ -149,7 +180,7 @@ def reconcile(t, saved, receipts, edits=None):
             require(type(ignore) is bool,"排除字段无效")
             if split is None:
                 split = ([{"code":suggested,"count":str(item["count"]),"amount":number(net)}]
-                         if suggested and not ignore else [])
+                         if suggested and not ignore and safe_suggestion(item, lines[suggested]) else [])
             require(isinstance(split,list) and len(split)<=len(lines),"成交行分配无效")
             require(not (split and ignore),"不能同时归属和排除同一商品")
             change = {"exclude":ignore,"allocations":[]}
@@ -157,6 +188,7 @@ def reconcile(t, saved, receipts, edits=None):
                 change["net"]=number(net)
             changes[key] = change
             alerts, allocated, parts, used = [],Decimal(),Fraction(),set()
+            conversion_issues = []
             if ignore:
                 excluded += net or Decimal()
                 alerts.append("确认排除")
@@ -164,7 +196,7 @@ def reconcile(t, saved, receipts, edits=None):
                 problems.append(item["name"]+" · 请选择原单品项或明确排除")
                 alerts.append("待确认原单归属" if manual else "待确认新增商品")
             for part in split:
-                require(isinstance(part,dict) and set(part)<={"code","count","amount","equivalent"}
+                require(isinstance(part,dict) and set(part)<={"code","count","amount","equivalent","piecesPerPack"}
                         and {"code","count","amount"}<=set(part),"分配明细缺少编码、份数或金额")
                 code=part["code"]
                 require(isinstance(code,str) and code in lines and code not in used,"分配编码重复或不属于原订单")
@@ -175,7 +207,13 @@ def reconcile(t, saved, receipts, edits=None):
                 require(value is not None or net is None,"请填写分配金额")
                 equivalent=part.get("equivalent",False)
                 require(type(equivalent) is bool,"包装核对状态无效")
-                change["allocations"].append(dict(code=code,count=nstr(count),amount=number(value),equivalent=equivalent))
+                allocation = dict(code=code,count=nstr(count),amount=number(value),equivalent=equivalent)
+                if "piecesPerPack" in part:
+                    pieces = part["piecesPerPack"]
+                    require(isinstance(pieces, str) and line["unit"] == "个" and len(split) == 1
+                            and not equivalent, "每袋个数仅用于整行按个分配")
+                    allocation["piecesPerPack"] = pieces
+                change["allocations"].append(allocation)
                 parts+=count
                 allocated+=value or Decimal()
                 linked=[p for p in packs if _code(p,lines)==code]
@@ -184,17 +222,19 @@ def reconcile(t, saved, receipts, edits=None):
                 if (not linked and not manual) or suggested!=code:
                     alerts.append("需确认替代关系")
                 try:
-                    size,note=mapped_size(item,line,equivalent)
+                    size,note=mapped_size(item,line,equivalent,store=t["original"].get("store"),
+                                          pieces=allocation.get("piecesPerPack"))
                     if note:
                         alerts.append(note)
                     qty=decimal(size*count)
                     require(qty.as_tuple().exponent >= -6,"实际数量超过六位小数")
                     if value is not None:
                         assigned[code].append(dict(item=key, reference=ref, name=item["name"], spec=item["spec"],
-                            supplier=item["supplier"], count=nstr(count), size=nstr(size), qty=number(qty),
+                            supplier=item["supplier"], count=nstr(count), size=size_text(size), qty=number(qty),
                             amount=number(value), note=note))
                 except Review as exc:
                     problems.append(f"{item['name']} · {exc}")
+                    conversion_issues.append(dict(code=code, reason=str(exc)))
             if split:
                 require(parts == item["count"] and (net is None or allocated == net),
                         item["name"]+" · 分配的份数或金额与成交明细不一致")
@@ -202,6 +242,8 @@ def reconcile(t, saved, receipts, edits=None):
                     alerts.append("一项实购分配多个原品项")
             purchase.append(dict(key=key,ref=ref,item=item,net=number(net),needsAllocation=needs_split,
                                  changes=list(dict.fromkeys(alerts)),mapped=change,suggested=suggested))
+            if conversion_issues:
+                purchase[-1]["conversionIssues"] = conversion_issues
         if net_sum!=sub:
             problems.append(ref+" · 逐行净实付合计 "+number(net_sum)+" 元，快驴商品实付 "+number(sub)+" 元")
     require(not set(edits)-set(changes),"分配中含其他订单的成交行")
@@ -279,15 +321,69 @@ def check_version(db,t,saved,version,digest,*,confirmed=False,trace=None):
     return data
 
 
-def edit(db,order,ticket,*,refs=None,edits=None,version=None):
+def _begin_edit(db, order, ticket):
     source,_,saved,stage,_,_,t=authorize(db,order,ticket,{Phase.SELECT,Phase.DIFFERENCES,Phase.VERIFIED})
     require(stage=="cart_ready","发货已开始，禁止更换成交记录")
+    rotate(db,source,ticket)
+    require(t["version"]==task(db,source)["version"], "订单状态已变化")
+    return source, saved, t
+
+
+def _saved_edits(db, source, choices):
+    """沿用业务明细完全相同的分配。重读产生的新截图仍由新版本完整校验。"""
+    from .receipt_reader import _transaction_fields
+    previous = latest(db, source)
+    if not previous:
+        return {}
+    old = previous["data"]
+    digests = old["receipt_hashes"]
+    same = set()
+    for receipt in choices:
+        ref = receipt["reference"]
+        digest = digests.get(ref)
+        if not digest:
+            continue
+        if digest == receipt_hash(receipt):
+            same.add(ref)
+            continue
+        prior = db.execute("""SELECT json_extract(j.value,'$.receipt') FROM agent_events e,
+            json_each(e.data) j WHERE e.source=? AND e.event='重读前成交凭据'
+            AND json_extract(j.value,'$.digest')=? ORDER BY e.id DESC LIMIT 1""",
+            (source, digest)).fetchone()
+        if prior:
+            saved = json.loads(prior[0])
+            if receipt_hash(saved) == digest and _transaction_fields(saved) == _transaction_fields(receipt):
+                same.add(ref)
+    return {row["key"]: row["mapped"] for row in old["actual"] if row["ref"] in same}
+
+
+def select_preview(db, order, ticket, refs, *, model_ready):
+    """选单立即填好可确定的行。剩余行只排队试算，不恢复重读之前的发货授权。"""
     with db:
-        rotate(db,source,ticket)
-        require(t["version"]==task(db,source)["version"], "订单状态已变化")
+        source, saved, t = _begin_edit(db, order, ticket)
+        choices = choose_receipts(db, source, refs)
+        edits = _saved_edits(db, source, choices)
+        data = reconcile(t, saved, choices, edits)
+        matches, _ = order_matches(db, t, data)
+        if matches:
+            data = reconcile(t, saved, choices, apply_mapping(data, matches))
+        version = _save_version(db, source, data)
+        remaining = pending(data)
+        event(db, source, "成交归属匹配", dict(method="选单本地", version=version,
+              matched=len(matches), pending=len(remaining)))
+        if model_ready and remaining and all(row["net"] not in (None, "") for row in remaining):
+            mark_preview(db, source)
+            return True
+        return False
+
+
+def edit(db,order,ticket,*,refs=None,edits=None,version=None):
+    with db:
+        source, saved, t = _begin_edit(db, order, ticket)
         if refs is not None:
             require(edits is None,"先选择成交订单，再确认商品分配")
             choices=choose_receipts(db,source,refs)
+            edits=_saved_edits(db,source,choices)
         else:
             current=latest(db,source)
             require(t["phase"] in {Phase.DIFFERENCES,Phase.VERIFIED} and current and

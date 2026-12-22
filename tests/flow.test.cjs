@@ -100,6 +100,7 @@ test('采购运行中撤销，保留已加商品并阻止后续点击', {skip:!p
    "    case=DirectTests('test_cart_mismatch');case.setUp()",
    "    try:",
    "        case.line.update(qty='15')",
+   "        self.workflow.batch_enabled=False  # 在第一份与第二份之间触发撤销",
    "        self.phone=case.phone",
    "        def observe(step,msg):",
    "            report(step,msg)",

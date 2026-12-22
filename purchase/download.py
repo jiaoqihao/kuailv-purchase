@@ -11,9 +11,11 @@ import re
 import subprocess
 import sys
 import tempfile
-from threading import Timer
+from threading import Event, Thread
+from time import monotonic
 from zipfile import BadZipFile, ZipFile
 
+from . import cancellation
 from .orders import OrderLine, load_orders
 from .verify import verify_download
 
@@ -21,6 +23,7 @@ from .verify import verify_download
 _ZONE = timezone(timedelta(hours=8))
 _SCRIPT = Path(__file__).resolve().parents[1] / "edi.cjs"
 _MANIFEST = "manifest.json"
+_SESSION_TIMEOUT = 600
 _NODE = str(_SCRIPT.with_name("node.exe")) if getattr(sys, "frozen", False) else "node"
 
 
@@ -104,6 +107,10 @@ class DownloadSession:
             return result["state"]
 
     def _request(self, directory, day, shipment=None, query=None, state=None):
+        # 仅订单扫描响应“停止”。查询和发货必须等待原请求收尾，不能沿用扫描的撤销令牌。
+        control = cancellation.current() if shipment is None and query is None else None
+        if control:
+            cancellation.check()
         if self.process is None or self.process.poll() is not None:
             self.close()
             if shipment:
@@ -117,8 +124,25 @@ class DownloadSession:
             except OSError:
                 raise ValueError("无法启动下载器，请检查 Node.js 是否已安装") from None
         proc = self.process
-        deadline = Timer(600, proc.kill)
-        deadline.start()
+        finished = Event()
+        deadline = monotonic() + _SESSION_TIMEOUT
+        expired = False
+
+        def interrupt():
+            nonlocal expired
+            while True:
+                remaining = deadline - monotonic()
+                if finished.wait(min(0.25, remaining) if control else remaining):
+                    return
+                if control and control.requested:
+                    break
+                if monotonic() >= deadline:
+                    expired = True
+                    break
+            proc.kill()  # 只结束本次专用下载器，唤醒阻塞在管道上的扫描线程。
+
+        watcher = Thread(target=interrupt, name="supplier-session-watch", daemon=True)
+        watcher.start()
         try:
             request = json.dumps({"day": day, "dir": str(directory), "shipment": shipment, "query": query, "state": state})
             proc.stdin.write((request + "\n").encode("ascii"))
@@ -127,11 +151,17 @@ class DownloadSession:
         except OSError:
             result = b""
         finally:
-            expired = not deadline.is_alive()
-            deadline.cancel()
-        if result not in (b"ok\n", b"error\n"):
+            finished.set()
+            watcher.join()
+        if control and control.requested:
             self.close()
-            raise ValueError("订单下载超时，请重试" if expired else "下载器已退出，请重新点击下载")
+            raise cancellation.Interrupted()
+        if expired or result not in (b"ok\n", b"error\n"):
+            self.close()
+            if shipment is not None or query is not None:
+                reason = "超时" if expired else "连接中断"
+                raise ValueError(f"商龙{reason}，发货状态待核实，请只查询状态，不要重复提交")
+            raise ValueError("订单下载超时，请核对商龙登录后重试" if expired else "下载器已退出，请重新点击下载")
         if result == b"error\n" or (directory / "error.txt").exists():
             raise ValueError(_error_message(directory))
 

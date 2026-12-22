@@ -32,7 +32,7 @@ h2{font-size:18px;margin:0}#time,small,footer{font-size:13px;color:var(--gray)}
 #message{font-size:17px;font-weight:600;margin:18px 0 25px;overflow-wrap:anywhere}
 #message.warn{color:#a25a0c}
 #manualCarts{background:#fff;border:1px solid #cbded2;color:#193830;overflow-wrap:anywhere}
-#manualCarts article+article{border-top:1px solid #bdddc6;margin-top:20px;padding-top:20px}
+#interruptedBuilds article+article,#manualCarts article+article{border-top:1px solid #bdddc6;margin-top:20px;padding-top:20px}
 #manualCarts .row{gap:12px;flex-wrap:wrap;margin:10px 0}
 #manualCarts p{margin:6px 0}
 #manualCarts button{background:#076552;color:#fff;font-size:16px;padding:0 18px;height:44px}
@@ -200,6 +200,12 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 #key{color:#163e33;background:#f4f6f2;border:1px solid #bdd2c7;border-radius:9px;flex:1;width:100%;min-width:160px;text-align:left;font:16px system-ui;padding:9px 14px}
 #key:focus{outline:2px solid #92bd9e}
 #ai small{display:block;margin-top:6px}
+#rememberOption{margin-top:12px;justify-content:flex-start;font-size:14px;gap:8px;cursor:pointer}
+#rememberKey{width:18px;height:18px;flex:none;accent-color:#076552}
+#rememberKey:focus-visible{outline:2px solid #076552;outline-offset:3px}
+#aiMsg.warn,#keyNotice{color:#984605;overflow-wrap:anywhere}
+#startError{position:relative;margin-top:14px;background:#fff4dc;color:#773f08;padding:10px 14px;border-radius:10px;font-size:14px}
+#startError a{color:inherit;font-weight:700;white-space:nowrap}
 #modelFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}
 #modelFields label{font-size:13px;display:grid;gap:4px}
 #modelFields input{width:100%;height:38px;color:#16493e;background:#f4f6f2;border:1px solid #c8dbd1;border-radius:8px;font-size:15px;text-align:left;padding:0 10px}
@@ -207,6 +213,10 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 @media(max-width:610px){#ai button{width:auto}#ai .controls{display:grid;grid-template-columns:repeat(3,1fr)}#key{grid-column:1/-1}}
 #manualCarts .subtle{font-size:13px}
 #manualCarts article,#manualCarts fieldset{min-width:0}
+#interruptedBuilds article{overflow-wrap:anywhere}
+#interruptedBuilds p{margin:8px 0}
+#cancelPanel .row{flex-wrap:wrap}
+#cancelPanel .ops{margin:0}
 #manualCarts .ops button,#manualCarts button{max-width:100%;white-space:normal;height:auto;min-height:38px;padding-top:8px;padding-bottom:8px}
 #manualCarts .ops button:not(.quiet):not(.withdraw){color:white}
 #manualCarts .entry{display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:8px;color:#254c42;font-size:14px;margin:7px 0;min-width:0}
@@ -227,6 +237,15 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 #manualCarts .groupHead{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:20px}
 #manualCarts .groupHead strong{font-size:16px}
 #manualCarts .mutationError{color:#a44619;background:#fff4e8;padding:12px;border-radius:10px}
+#manualCarts .issueIndex{border:1px solid #ebd2a7;background:#fffaf0;border-radius:12px;padding:14px;margin:12px 0;color:#743b0a;font-size:14px}
+#manualCarts .issueLinks{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:6px;margin-top:7px}
+#manualCarts .issueLinks+b{display:block;margin-top:14px}
+#manualCarts button.issueLink{min-width:0;padding:7px 10px;background:white;color:#763907;border:1px solid #ead6b5;border-radius:8px;justify-content:space-between;text-align:left;font-size:14px;line-height:1.4}
+#manualCarts button.issueLink:after{content:'↓';flex:none}
+#manualCarts button.issueLink:hover{background:#fff1d7}
+#manualCarts .purchaseLine.issueBlock{border-left:4px solid #b84f29}
+#manualCarts .purchaseLine.issueReview{border-left:4px solid #d99b44}
+#manualCarts .purchaseLine:focus,#manualCarts .entry :focus,#manualCarts button.issueLink:focus-visible,#manualCarts .lineTable [tabindex="-1"]:focus{outline:2px solid #076552;outline-offset:3px}
 @media(max-width:610px){#manualCarts .purchaseLine{padding:12px}#manualCarts button{font-size:14px}}
 .replay{margin:0 12px 16px;overflow-wrap:anywhere;min-width:0}
 .replay .ops{align-items:flex-start}
@@ -267,9 +286,12 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 </div>
 </div>
 </div>
+<p id="startError" role="alert" hidden><span id="startReason"></span> <a id="modelLink" href="#ai" hidden>前往模型设置</a></p>
 </div>
 <section id="cancelPanel" hidden>
-<div class="row"><strong id="cancelTarget"></strong><button type="button" id="stopPurchase">撤销本次采购</button></div>
+<div class="row"><strong id="cancelTarget"></strong><div class="ops">
+<button type="button" id="pausePurchase" hidden>暂停并保留进度</button>
+<button type="button" id="stopPurchase">撤销本次采购</button></div></div>
 </section>
 <section id="promptPanel" hidden>
 <div class="row"><h2><label for="buyerPrompt">智能体系统提示词</label></h2><small id="promptCount"></small></div>
@@ -278,9 +300,11 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 <div class="promptActions"><button id="resetPrompt" type="button">恢复默认</button><button id="savePrompt" type="button" disabled>保存提示词</button></div></div>
 <small id="promptMsg" role="status"></small>
 </section>
+<section id="interruptedBuilds" aria-live="polite" hidden></section>
 <section id="manualCarts" aria-live="polite" hidden></section>
 <section id="execution"><div class="row"><h2>采购进度<span id="engineStatus" class="tag" hidden></span></h2><small id="time"></small></div>
 <p id="message" role="status">正在连接工作台…</p>
+<p id="progressNotice" role="status" class="attention" hidden></p>
 <div id="bill" hidden>
 <h2 id="billTitle"></h2>
 <div id="lines"></div>
@@ -302,9 +326,13 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 </section>
 <section id="ai" hidden>
 <div class="row"><h2>多模态模型与智能复核</h2><span id="aiState" class="tag"></span></div>
-<small>程序采购可用 DeepSeek 复核商品。智能体采购会发送快驴页面截图、商品和采购需求，按调用量计费。密钥只保存在本次服务内存中。</small>
+<small>智能体采购会向所选模型发送快驴页面截图、商品和采购需求，按调用量计费。</small>
+<small id="matchGuide" hidden>回填时会先在本机匹配已核实的商品。未配置密钥时，可在「等待确认差异」中人工核对，或配置密钥后重试。</small>
 <div class="controls"><input id="key" type="password" autocomplete="off" spellcheck="false" aria-label="DeepSeek API Key" maxlength="200" placeholder="输入 DeepSeek API Key">
 <button id="saveKey">保存</button><button id="testKey">测试连接</button><button id="clearKey">清除</button></div>
+<label id="rememberOption" hidden><input id="rememberKey" type="checkbox" autocomplete="off" aria-describedby="keyGuide">在本机加密记住 DeepSeek 密钥（仅当前 Windows 用户）</label>
+<small id="keyGuide"></small>
+<small id="keyNotice" role="status" hidden></small>
 <small id="aiMsg" role="status"></small>
 <details><summary>智能体模型与单品预算　</summary>
 <small id="modelInfo"></small><div id="modelFields"></div>
@@ -407,6 +435,13 @@ function render(s){
   $('stopPurchase').textContent=s.activeOrder?'撤销本次采购':'停止本次扫描';
   $('cancelTarget').textContent=s.cancelling?'正在停止采购，等待当前操作结束…':
      s.activeOrder?'正在采购 · '+s.activeOrder:'正在扫描采购需求';
+  $('pausePurchase').hidden=!s.activeOrder;
+  $('pausePurchase').disabled=!!s.cancelling;
+  $('pausePurchase').onclick=async()=>{
+   if(!confirm('暂停 '+s.activeOrder+' 和本轮后续任务？已发出的操作可能仍会完成。系统会保留本单进度，下次扫描可继续。'))return;
+   $('pausePurchase').disabled=true;
+   await api('pause-purchase',{token:s.cancelToken});
+  };
   $('stopPurchase').disabled=!!s.cancelling;
   $('stopPurchase').onclick=async()=>{
    const what=s.activeOrder?'撤销 '+s.activeOrder+' 的本地采购，并停止本轮后续任务？定时扫描将跳过此单。':'停止本次扫描？已完成和待付款的单据将保留。';
@@ -433,8 +468,8 @@ function render(s){
   $('ai').hidden=false;
   renderConfig(s.modelConfig);
   $('saveModel').disabled=s.running;
-  if(typeof s.configured==='boolean')$('aiState').textContent=s.configured?'已配置':agent?'请先配置 API Key':'未配置 · 本地规则';
-  $('saveKey').disabled=$('clearKey').disabled=s.running||s.scheduled;
+  syncKeyState(s,agent);
+  if(s.running||s.interruptedBuilds)renderBuilds(s.interruptedBuilds||[],automatic);
   if(s.manualCarts)renderCarts(s.manualCarts);
   steps[4].lastChild.textContent='成交对账';
   $('foot').textContent=(automatic?'保持手机解锁，快驴停在首页、购物车或订单页。':'读取需求时无需连接手机。点击「已付款 · 一键回填商龙」前，请连接并解锁手机，打开快驴。')+'程序按成交记录回填，运费及其他费用单列。';
@@ -451,6 +486,11 @@ function render(s){
  $('time').textContent=s.updated?s.trigger+' · '+s.updated+' 北京时间':'等待执行';
  $('message').textContent=s.message;
  $('message').className=s.result==='review'?'warn':'';
+ const notice=$('progressNotice');
+ notice.hidden=!s.running||!(s.waitingForPayment||s.idleSeconds>=90);
+ if(!notice.hidden)notice.textContent=s.waitingForPayment?
+   '正在等待同店前单，如连续 15 分钟没有处理请求，本轮将暂停等待。前单完成后可重新扫描。':
+   '已 '+s.idleSeconds+' 秒没有新进度。请核对当前步骤、网络和手机状态，勿重复加购、付款或发货。';
  steps.forEach((el,i)=>{
   const manual=interactive&&s.auto_purchase===false;
   el.hidden=manual&&(i===2||i===3);
@@ -477,23 +517,78 @@ function render(s){
 async function api(action,data={}){
  const n=++serial;
  try{
-  const r=await fetch('/'+action,{method:'POST',headers:{'X-Desk':init.token,'Content-Type':'application/json'},body:JSON.stringify(data)});
-  if(r.status===403)throw Error('工作台已重启，请刷新网页');
-  const s=await r.json();if(!r.ok)throw Error(s.error);
+  const s=await detailRequest(action,data);
   if(n>shown){shown=n;render(s)}
+  if(['start','purchase-engine','auto-purchase'].includes(action))$('startError').hidden=true;
   return s;
- }catch(e){$('message').textContent=e.message||'连接中断，请刷新网页';$('message').className='warn';return null}
+ }catch(e){
+  if(action==='status'&&n<shown)return null;
+  const msg=(e.message||'连接中断，请刷新网页')+(action==='status'&&!/已重启/.test(e.message)?' 正在自动重连。':'');
+  $('message').textContent=msg;$('message').className='warn';
+  if(action==='start'){
+   $('startReason').textContent=msg;
+   $('modelLink').hidden=!interactive||!(/模型|密钥|API Key/i.test(msg));
+   $('startError').hidden=false;
+  }
+  return null;
+ }
 }
+let keyBusy=false,keyLocked=true,keyProvider='',canRemember=false,rememberDirty=false;
+function keyControls(){
+ const deepseek=keyProvider==='deepseek';
+ $('key').hidden=$('saveKey').hidden=$('clearKey').hidden=!deepseek;
+ $('rememberOption').hidden=!canRemember;
+ $('key').disabled=$('testKey').disabled=keyBusy;
+ $('saveKey').disabled=$('clearKey').disabled=$('rememberKey').disabled=keyBusy||keyLocked;
+}
+function syncKeyState(s,agent){
+ keyLocked=s.running||s.scheduled;
+ // 部分操作仅返回扫描状态，不能由此清空设置或覆盖未提交的选择。
+ if(s.modelConfig&&typeof s.modelReady==='boolean'){
+  keyProvider=s.modelConfig.provider;
+  const deepseek=keyProvider==='deepseek';
+  canRemember=deepseek&&s.rememberSupported===true;
+  const remembered=deepseek&&s.keyRemembered===true;
+  if(!rememberDirty)$('rememberKey').checked=remembered;
+  $('matchGuide').hidden=s.modelReady;
+  $('aiState').textContent=s.modelReady?(remembered?'已配置 · 已在本机加密保存':'已配置'):
+   agent?'智能体采购需要密钥':'未配置 · 本地匹配';
+  $('keyGuide').textContent=!deepseek?'兼容接口使用独立的 KUAILV_AGENT_API_KEY，请在配置后重启工作台。':
+   remembered?'已在本机加密保存。取消勾选后重新输入密钥并保存，或点击「清除」，均会删除本机副本。':
+   canRemember?'默认仅本次服务有效。勾选并保存后，重启工作台可自动读取。测试连接不会保存密钥。':
+   '当前仅支持本次服务使用，重启后需重新输入密钥。';
+  $('keyNotice').hidden=!deepseek||!s.keyNotice;
+  $('keyNotice').textContent=deepseek?s.keyNotice||'':'';
+ }
+ keyControls();
+}
+$('rememberKey').onchange=()=>{rememberDirty=true};
 async function changeKey(op){
- const key=op==='clear'?'':$('key').value.trim();
- $('aiMsg').textContent='正在处理…';
- $('testKey').disabled=true;
- const state=await api('deepseek',{op,key});
- $('testKey').disabled=false;
- if(!state){$('aiMsg').textContent=$('message').textContent;return}
- if(op!=='test')$('key').value='';
- $('aiMsg').textContent=op==='clear'?'本次服务已清除 DeepSeek 密钥。':op==='save'?'已保存，下一轮生效。':
-  '图像测试通过 · '+state.modelTest.model+' · '+state.modelTest.ms+' 毫秒 · 预计 ¥'+(state.modelTest.cost??'未知')+(key?'。点击保存后生效。':'');
+ if(keyBusy||op!=='test'&&(keyLocked||keyProvider!=='deepseek'))return;
+ const key=op==='clear'||keyProvider!=='deepseek'?'':$('key').value.trim();
+ const body={op,key};
+ if(op==='save')body.remember=canRemember&&$('rememberKey').checked;
+ const note=$('aiMsg');
+ note.className='';note.textContent='正在处理…';
+ keyBusy=true;keyControls();
+ try{
+  if(op==='save'&&!key)throw Error('请重新输入 DeepSeek 密钥后再保存。');
+  const n=++serial;
+  const state=await detailRequest('deepseek',body);
+  if(op!=='test'){
+   $('key').value='';
+   rememberDirty=false;
+   $('rememberKey').checked=state.keyRemembered===true;
+   if(op==='save'&&state.modelReady&&!$('modelLink').hidden)$('startError').hidden=true;
+  }
+  if(n>shown){shown=n;render(state)}
+  note.textContent=op==='clear'?'已清除密钥。':op==='save'?
+   (state.keyRemembered?'已在本机加密保存。':'已保存，仅本次服务有效。'):
+   '图像测试通过 · '+state.modelTest.model+' · '+state.modelTest.ms+' 毫秒 · 预计 ¥'+(state.modelTest.cost??'未知')+(key?'。尚未保存，请点击「保存」。':'');
+ }catch(e){
+  note.textContent=e.message||'操作未完成，请检查工作台连接。';
+  note.className='warn';
+ }finally{keyBusy=false;keyControls()}
 }
 $('saveKey').onclick=()=>changeKey('save');
 $('testKey').onclick=()=>changeKey('test');
@@ -627,8 +722,7 @@ function recordDeletion(r,actions){
    if(!confirm('删除 '+r.order_id+'（'+r.updated+'）这条本地采购记录及明细？不会撤销加购、付款或发货，也不会解除防重复保护。'))return;
    remove.disabled=true;
    try{
-    const res=await fetch('/delete-record',{method:'POST',headers:{'Content-Type':'application/json','X-Desk':init.token},body:JSON.stringify({id:r.id,batch:r.batch})});
-    if(!res.ok)throw Error((await res.json()).error||'删除失败，请刷新页面');
+    await detailRequest('delete-record',{id:r.id,batch:r.batch});
     ++queryId;cache='';await records();
    }catch(e){alert(e.message||'删除失败，请重试');remove.disabled=false}
   };
@@ -638,9 +732,7 @@ function recordDeletion(r,actions){
 async function records(){
  const id=++queryId;
  try{
-  const response=await fetch('/records',{method:'POST',headers:{'Content-Type':'application/json','X-Desk':init.token},body:JSON.stringify({offset})});
-  if(!response.ok)throw Error();
-  const data=await response.json();if(id!==queryId)return;
+  const data=await detailRequest('records',{offset});if(id!==queryId)return;
   if(offset&&!data.records.length){offset=Math.max(0,offset-20);return records()}
   const next=JSON.stringify([data,offset]);if(cache===next)return;
   $('summary').textContent=data.current.length?'最近批次 · '+data.current.length+' 单':'暂无记录';
@@ -649,14 +741,12 @@ async function records(){
   $('archive').replaceChildren(orderTable(data.records,'往期记录'));
   $('prev').disabled=!offset;$('next').disabled=!data.more;
   cache=next;
- }catch{cache='';$('summary').textContent='记录读取失败，正在重试'}
+ }catch{if(id===queryId){cache='';$('summary').textContent='记录读取失败，正在重试'}}
 }
 $('prev').onclick=()=>{offset=Math.max(0,offset-20);records()};
 $('next').onclick=()=>{offset+=20;records()};
 async function showStores(){
- const response=await fetch('/stores',{method:'POST',headers:{'X-Desk':init.token,'Content-Type':'application/json'},body:'{}'});
- if(!response.ok)return;
- const {stores}=await response.json();
+ const {stores}=await detailRequest('stores',{});
  $('storeCount').textContent='已配置 '+stores.filter(row=>row.sources.length).length+' / '+stores.length+' 家';
  for(const row of stores){
   const entry=document.createElement('div');
@@ -669,7 +759,9 @@ async function showStores(){
  $('bindings').hidden=!stores.length;
 }
 if(interactive&&init.quantityRule===2)showStores().catch(()=>{ $('bindings').hidden=true });
-async function poll(){await Promise.all([api('status'),records()]);setTimeout(poll,1200)}
+async function poll(read){
+ try{await read()}finally{setTimeout(()=>poll(read),1200)}
+}
 if(!init.dailySchedule){
  $('old').hidden=false;
  $('newVersion').href=demo?'http://127.0.0.1:8768/':'http://127.0.0.1:8774/';
@@ -677,5 +769,8 @@ if(!init.dailySchedule){
  document.querySelector('.hero').hidden=true;
  $('message').closest('section').hidden=true;
  $('orders').closest('section').hidden=true;
-}else poll();
+}else{
+ poll(()=>api('status'));
+ poll(records);
+}
 </script></html>

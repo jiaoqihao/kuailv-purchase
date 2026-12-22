@@ -29,7 +29,8 @@ def order_context(shared):
 
 def recent_options(catalog):
     """只重放本行已观察过、未失效且包装可行的检索线索。必须返回原页面重新核价。"""
-    offers, _ = calculate(catalog.line, (c for k,c in catalog.cards.items() if k not in catalog.blocked))
+    offers, _ = calculate(catalog.line, (c for k,c in catalog.cards.items() if k not in catalog.blocked),
+                          memory=getattr(catalog,"memory",()), store=getattr(catalog,"store",None))
     return [dict(title=q["title"], package=q["package"], search=catalog.cards[q["candidate_id"]]["query"],
                  enough=not q["shortage"], within=q["within"], note=q["warning"])
             for q in offers if not q["blocked"]][:24]
@@ -48,6 +49,7 @@ class DecisionLoop:
                               and harness.catalog and not harness.catalog.locked_id else [])
         self.unsubmitted=set()
         self.inspections = {}
+        self.estimate_reminder = False
 
     def _next(self):
         h, obs = self.h, self.h.seen
@@ -92,13 +94,23 @@ class DecisionLoop:
             quotes=h.comparison.get("quotes",[])
             context["comparison"] = dict(h.comparison,quotes=[{k:v for k,v in q.items() if k not in
                 {"package_info","appearance"} and v not in ("",None)} for q in quotes])
+            if not h.search_verified:
+                context["comparison"].pop("estimate_options", None)
+            elif not h.catalog.selected:
+                context["preferred_on_screen"] = [q["candidate_id"] for q in quotes
+                    if q["candidate_id"] in h.catalog.visible and q.get("repeat_source")
+                    and q.get("quantity_preferred") and not q.get("shortage") and not q.get("blocked")]
+            if self.intent.get("fixed_products"):
+                context["remaining_fixed_searches"] = [q for q in self.intent["fixed_products"]
+                                                       if q not in h.verified_queries]
             context["candidates"] = [{k:x.get(k) for k in ("candidate_id","title","quality","monthly_sales",
                                      "package","query","purchase_label","stock") if x.get(k)} for x in h.catalog.short()]
             context["selected"] = ({k:v for k,v in h.catalog.selected.items() if k not in
                                     {"package_info","photos"}} if h.catalog.selected else None)
             context["locked_id"] = getattr(h.catalog, "locked_id", None)
             if h.search_verified and not h.catalog.selected:
-                valid={q["candidate_id"] for q in quotes if not q.get("blocked")}
+                valid={q["candidate_id"] for q in [*quotes,*h.comparison.get("estimate_options",[])]
+                       if not q.get("blocked")}
                 keys=sorted(h.catalog.cards,key=lambda k:(k not in h.catalog.visible,k not in valid))
                 cards=[h.catalog.cards[k] for k in keys if k in valid or k in h.catalog.visible]
                 index, images = comparison(h.trace, cards)
@@ -134,7 +146,16 @@ class DecisionLoop:
                 self.last_screen = screen
                 h.budget.check()
                 cmd = self._next()
+                if hasattr(h, "recover_navigation"):
+                    cmd = h.recover_navigation(cmd)
                 if "review" in cmd:
+                    if (h.search_verified and h.comparison.get("estimate_options") and not self.estimate_reminder
+                            and any(x in cmd["review"] for x in ("件数", "个数", "按个", "包装数量", "缺少报价"))):
+                        self.estimate_reminder = True
+                        self.problem = ("可查看 comparison.estimate_options，在商品和重量合适时给出 "
+                                        "selection.estimated_size，按袋选购并说明估算依据。")
+                        self.history.append({"error":self.problem})
+                        continue
                     if (obs.view["page"]=="editor" and h.nav.typed and h.nav.typed not in self.unsubmitted
                             and any(b.kind in {"submit","keyboard"} for b in h.buttons.values())):
                         self.unsubmitted.add(h.nav.typed)
@@ -180,6 +201,9 @@ class DecisionLoop:
                     if cmd["tool"] == "输入文字":
                         h.cart.report(3, f"{h.requirement['name']} · 搜索「{cmd['args']['text']}」")
                 step = (screen, cmd["tool"], encode(cmd["args"]))
+                if plus and "selection" in cmd and not getattr(h.catalog, "selected", None):
+                    proposal = cmd["selection"]
+                    step += (proposal["count"], proposal.get("estimated_size"))
                 if step in self.failed_steps:
                     raise Review("同屏操作未生效，请换策略")
                 if (cmd["tool"]=="输入文字" and cmd["args"]["text"] in self.searched and

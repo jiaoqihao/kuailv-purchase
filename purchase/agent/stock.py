@@ -1,12 +1,14 @@
 """逐规格可购上限与多款补足。仅根据可复核控件和购物车增量计算余额。"""
 
 from decimal import Decimal
+from fractions import Fraction
 import json
 
 from ..checkout import require
 from ..plan import number
 from .checkpoint import event, item_state, save_item, task
 from .identity import sku, norm
+from .packaging import decimal
 from .schemas import Phase
 
 from ..availability import stock_limit
@@ -60,7 +62,7 @@ def verify_partial(order, code, *, issue=None, seen=None):
     require(not any(r.sku==key for r in order.baseline) and db.execute(
         "SELECT COALESCE(SUM(after_qty-before_qty),0) FROM agent_writes WHERE source=? AND code=? AND sku=? AND status='confirmed'",
         (source,code,key)).fetchone()[0]==count, "该商品不是本行可核实增量")
-    actual=Decimal(choice["size"])*count
+    actual=decimal(Fraction(choice["size"])*count)
     left=Decimal(original["qty"])-sum((Decimal(v["actual"]) for v in portions),Decimal())-actual
     if left <= 0:
         return False

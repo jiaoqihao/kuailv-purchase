@@ -22,7 +22,7 @@ from tests.test_vision import answer
 
 class BatchAuditTests(TestCase):
     def test_confirmed_batch_span_is_counted_without_inventing_click_records(self):
-        from tools.v2_report import confirmed_spans
+        from purchase.agent.checkpoint import confirmed_spans
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.execute("create table agent_writes(source,code,data,before_qty,after_qty,status)")

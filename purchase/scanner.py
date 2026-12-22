@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from datetime import datetime, timedelta, timezone
 import secrets
+import time
 import re
 from threading import Condition, Thread
 
@@ -21,6 +22,9 @@ def clock():
 
 
 class Scanner:
+    # 同店前单仍受数据库保护，超时只释放扫描线程，绝不替用户付款或继续改车。
+    PAYMENT_IDLE_SECONDS = 15 * 60
+
     def __init__(self, factory, *, payments=False, interactive=False, now=beijing_now,
                  settings=None, get_key=lambda: ""):
         self.factory = factory
@@ -31,6 +35,9 @@ class Scanner:
         self.pending = False
         self.control = None
         self.writebacks = deque()
+        self.active_writeback = None
+        self.last_progress = time.monotonic()
+        self.payment_deadline = None
         self.payments = payments and not interactive
         self.interactive = interactive
         self.settings = settings
@@ -68,8 +75,12 @@ class Scanner:
                 with self.control.lock:
                     extra = dict(cancelToken=self.control.token, activeOrder=self.control.order,
                                  cancelling=self.control.requested)
+            busy = ([self.active_writeback] if self.active_writeback else []) + list(self.writebacks)
             return dict(
                 self.state,
+                writebackOrders=busy,
+                waitingForPayment=self.payment_deadline is not None and not self.active_writeback,
+                idleSeconds=int(time.monotonic() - self.last_progress) if self.state["running"] else 0,
                 **extra,
                 events=self.state["events"][:],
                 next=self.due.strftime("%Y-%m-%d %H:%M") if self.due else "",
@@ -162,11 +173,19 @@ class Scanner:
                 if self.stopping:
                     raise RuntimeError("服务已关闭，待付款购物车已保留")
                 if released():
+                    self.payment_deadline = None
                     return
                 if not runner or not self.writebacks:
-                    self.lock.wait(timeout=2)
+                    if self.payment_deadline is None:
+                        self.payment_deadline = time.monotonic() + self.PAYMENT_IDLE_SECONDS
+                    remaining = self.payment_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError("同店前单仍未完成，本单未操作。请先处理前单，再重新扫描")
+                    self.lock.wait(timeout=min(2, remaining))
                     continue
-                order = self.writebacks.popleft()
+                self.active_writeback = order = self.writebacks.popleft()
+                self.last_progress = time.monotonic()
+                self.payment_deadline = None
             previous = self.state["running_engine"]
             try:
                 with cancellation.Control().scope():
@@ -175,39 +194,45 @@ class Scanner:
             except (RuntimeError,ValueError) as exc:
                 self.report(5,str(exc))
             finally:
-                self._show_engine(previous)
+                with self.lock:
+                    self.active_writeback = None
+                    self._show_engine(previous)
+                    self.lock.notify_all()
 
-    def stop_purchase(self, token):
+    def stop_purchase(self, token, *, preserve=False):
         with self.lock:
             if not self.interactive or not self.control:
                 raise ValueError("当前没有可撤销的采购任务")
-            self.control.stop(token)
+            self.control.stop(token, preserve=preserve)
             self.state.update(message="正在停止采购，等待当前操作结束…")
             self.lock.notify_all()
             return self.status()
 
-    def start(self, *, expected_auto=None, retry=None):
+    def start(self, *, expected_auto=None, retry=None, resume_build=None):
         with self.lock:
             if expected_auto is not None and expected_auto is not self.state["auto_purchase"]:
                 raise ValueError("自动采购设置已改变，请核对当前开关后重试")
-            if retry and self.state["running"]:
+            if (retry or resume_build) and self.state["running"]:
                 raise ValueError("请等当前任务结束后再重新采购")
             if not self.state["running"]:
                 self._require_model()
-                self._queue("手动", retry=retry)
+                self._queue("手动", retry=retry, resume_build=resume_build)
                 self.lock.notify()
             return self.status()
 
     def queue_writeback(self, order):
         with self.lock:
-            if order not in self.writebacks:
-                self.writebacks.append(order)
+            if order == self.active_writeback or order in self.writebacks:
+                return
+            self.writebacks.append(order)
             self.state["running"] = True
             self.lock.notify_all()
 
-    def _queue(self, trigger, *, scan=True, retry=None):
+    def _queue(self, trigger, *, scan=True, retry=None, resume_build=None):
         self.pending = scan
-        self.control = cancellation.Control(retry) if scan and self.interactive else None
+        self.last_progress = time.monotonic()
+        self.payment_deadline = None
+        self.control = cancellation.Control(retry, resume_build=resume_build) if scan and self.interactive else None
         if trigger == "定时":
             self.last_daily = self.due.date()
             self._schedule()
@@ -231,6 +256,7 @@ class Scanner:
                 raise RuntimeError("工作台正在关闭")
             if stage is not None:
                 self.state["stage"] = stage
+            self.last_progress = time.monotonic()
             self.state.update(message=message, updated=clock())
             self.state["events"] = [[clock(), message], *self.state["events"][:79]]
 
@@ -259,7 +285,7 @@ class Scanner:
                     if self.pending:
                         self.pending = False
                     else:
-                        order = self.writebacks.popleft()
+                        self.active_writeback = order = self.writebacks.popleft()
                         self._queue("付款确认", scan=False)
                 try:
                     if runner is None:
@@ -283,7 +309,7 @@ class Scanner:
                         with self.control.scope():
                             cancellation.check()
                             result, message = runner.run(self.report)
-                            if result != "withdrawn":
+                            if result not in {"withdrawn", "paused"}:
                                 self.control.focus("")
                     else:
                         result, message = runner.run(self.report)
@@ -293,8 +319,12 @@ class Scanner:
                     result, message = "review", str(exc)
                 except Exception:
                     result, message = "review", "本次执行异常，请核实浏览器、手机和订单状态"
+                if self.interactive and runner is not None:
+                    runner.advisor_key = ""
                 with self.lock:
                     self.control = None
+                    self.active_writeback = None
+                    self.payment_deadline = None
                     self.state.update(running=bool(self.writebacks), result=result, message=message, updated=clock())
                     self._schedule()
                     self.lock.notify_all()

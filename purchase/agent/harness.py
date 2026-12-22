@@ -1,16 +1,17 @@
 """智能体只能从这五个动作中选择。观察、计算、落盘和加购核实由程序完成。"""
 
+import re
 from uuid import uuid4
 
 from ..checkout import require
 from ..cart_screen import is_cart
 from ..device import Review
 from ..history import stamp
-from .navigation import related_searches, result_matches
+from .navigation import StaleNavigation, related_searches, result_matches
 from ..packing import clean
 from .checkpoint import event, task
 from .intent import query
-from .recovery import WriteUncertain
+from .recovery import NavigationRecovery, WriteUncertain
 from .schemas import encode, Phase
 
 
@@ -65,12 +66,15 @@ def validate_command(cmd, seen):
         query(args["text"])
     if "selection" in cmd:
         s = cmd["selection"]
-        require(tool == "点击按钮" and isinstance(s, dict) and set(s)-{"visual"} ==
+        require(tool == "点击按钮" and isinstance(s, dict) and set(s)-{"visual","estimated_size"} ==
                 {"candidate_id", "count", "reason", "difference"} and type(s["count"]) is int
                 and 1 <= s["count"] <= 9999 and all(isinstance(s[k], str) and 0 < len(s[k].strip()) <= 480
                 for k in ("candidate_id", "difference", "reason")), "选品说明格式有误")
         require(any(x["id"] == args["button"] and x.get("candidate_id") == s["candidate_id"]
                     for x in seen.view["buttons"]), "选品编号和加号不一致")
+        if "estimated_size" in s:
+            require(isinstance(s["estimated_size"], str) and re.fullmatch(r"[1-9][0-9]{0,5}", s["estimated_size"]),
+                    "每销售份预估数量须为正整数字符串")
         if "visual" in s or s["candidate_id"] in seen.view.get("photographed",[]):
             require(isinstance(s.get("visual"),str) and 0<len(s["visual"].strip())<=400,
                     "需说明实看商品图片后的判断，图片无法判断时注明限制")
@@ -87,6 +91,9 @@ class Harness:
         self.catalog, self.cart = catalog, cart
         if self.catalog is not None:
             self.catalog.trace = self.trace
+            self.catalog.memory = self.memory
+            self.catalog.store = dict(app=requirement.get("store"), org=requirement.get("organization"),
+                                      warehouse=requirement.get("warehouse"))
         self.complete = self.search_verified = False
         self.previous = self.last_result = None
         self.buttons = {}
@@ -95,6 +102,7 @@ class Harness:
         self.opened_specs = set()
         self.seen_specs = set()
         self.anchor=None
+        self.recovery = NavigationRecovery()
 
     def _verify_results(self,seen):
         term=self.nav.last_query
@@ -124,6 +132,10 @@ class Harness:
     def seen(self):
         return self.observer.current
 
+    def _free_browsing(self):
+        return bool(self.catalog and not self.catalog.locked_id and not self.catalog.selected
+                    and not self.catalog.filled and not self.requirement.get("acquired"))
+
     def observe(self):
         seen = self.observer.read(self.code, previous=self.previous, goal=self.requirement,
                                   known=self.catalog.short() if self.catalog else ())
@@ -140,11 +152,22 @@ class Harness:
                 from .pricing import explore
                 self.comparison = explore(self.catalog,self.verified_queries,self.seen_specs,
                                           self.opened_specs,self.budget.config.searches)
-        allowed = {q["candidate_id"] for q in self.comparison.get("quotes", []) if not q.get("blocked")}
+        allowed = {q["candidate_id"] for group in ("quotes", "estimate_options")
+                   for q in self.comparison.get(group, []) if not q.get("blocked")}
         if getattr(self.catalog, "locked_id", None):
             allowed.intersection_update({self.catalog.locked_id})
         self.buttons = self.nav.buttons(seen, {k: v for k, v in self.catalog.visible.items() if k in allowed}
                                         if self.catalog else {})
+        detail_sources = {}
+        if self.catalog and self.search_verified:
+            if self._free_browsing():
+                self.buttons = self.recovery.prepare(self.nav.last_query, seen, self.buttons)
+            for i, button in self.buttons.items():
+                if button.kind == "detail":
+                    ids = [k for k, card in self.catalog.visible.items()
+                           if seen.frame.nodes[card["title_index"]] == button.node]
+                    if len(ids) == 1:
+                        detail_sources[str(i)] = ids[0]
         # 从购物车返回时，可能落在上一个品项的结果页中段，不能把它当成本行的检索。
         stale_results = self.catalog and not self.search_verified and seen.view["page"] in {"results","spec"}
         if stale_results:
@@ -172,8 +195,19 @@ class Harness:
         seen.view["verified_query"] = self.nav.last_query if self.search_verified else ""
         with self.db:
             event(self.db, self.source, "本页按钮", {"observation_id": seen.id, "buttons": seen.view["buttons"],
-                  "tools": seen.view["tools"]}, self.code)
+                  "tools": seen.view["tools"], "detail_sources": detail_sources}, self.code)
         return seen
+
+    def recover_navigation(self, command):
+        if "review" not in command or not self._free_browsing():
+            return command
+        validate_command(command, self.seen)
+        cmd = self.recovery.recover(self.seen, self.nav.last_query, self.search_verified, self.buttons, command)
+        if cmd is not command:
+            validate_command(cmd, self.seen)
+            with self.db:
+                event(self.db, self.source, "异常恢复", dict(problem=command["review"], navigation=cmd), self.code)
+        return cmd
 
     def _plus(self, seen, button, op, command):
         from .checkpoint import save_item
@@ -244,7 +278,12 @@ class Harness:
             else:
                 if name == "输入文字":
                     self.budget.search(query(args["text"]), seen.digest)
-                result = self.nav.navigate(seen, name, args, button)
+                try:
+                    result = self.nav.navigate(seen, name, args, button)
+                except StaleNavigation:
+                    self.recovery.record(self.nav.last_query, seen, button, stale=True)
+                    raise
+                self.recovery.record(self.nav.last_query, seen, button)
                 if button and button.kind=="expand" and self.search_verified and "收起" not in button.label:
                     self.opened_specs.add((self.nav.last_query,button.label))
             status = "confirmed"

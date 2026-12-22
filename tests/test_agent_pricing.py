@@ -63,6 +63,19 @@ class AgentPricingTests(TestCase):
             with self.assertRaises(Review):
                 parse_package(bad)
 
+    def test_single_stick_weight_is_not_an_extra_package(self):
+        for raw in ("1.8kg/根", "1.8 公斤／根", "1800g/根", "3.6斤/根"):
+            with self.subTest(raw=raw):
+                pack = parse_package(raw)
+                self.assertEqual(pack.source, raw)
+                self.assertEqual(pack.convert("斤"), Fraction(18, 5))
+                self.assertEqual(pack.convert("克", 2), 3600)
+                self.assertEqual(pack.convert("根", 2), 2)
+        for raw in ("约1.8kg/根", "约每份1.8kg/根", "1-2kg/根", "0kg/根", "1.8L/根",
+                    "1kg×2根/根", "2袋/根", "1kg/根/袋", "500g香肠，1kg/根"):
+            with self.subTest(raw=raw), self.assertRaises(Review):
+                parse_package(raw)
+
     def test_nearest_larger_tie_and_price_guard(self):
         self.assertEqual(nearest(5, Fraction(2)), 3)
         self.assertEqual(nearest(1, Fraction(3)), 1)

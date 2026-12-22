@@ -39,6 +39,24 @@ class CalculationTests(TestCase):
         with self.assertRaises(Review):
             unit_price(Decimal("1.23"),Decimal("1200000"))
 
+    def test_saved_sausage_mapping_uses_actual_weight_and_price(self):
+        line = dict(item_code="H01", name="员工餐-方腿", qty="3", unit="斤")
+        t = dict(original=dict(lines=[line]), signature="snapshot")
+        saved = dict(doc=dict(basis="demand"), packs=[])
+        item = dict(name="三文治香肠1.8kg/根", spec="1.8kg/根", count=1, net="18.04")
+        proof = receipt([item])
+        key = proof["reference"] + "/1"
+        edits = {key: dict(exclude=False, allocations=[
+            dict(code="H01", count="1", amount="18.04", equivalent=False)])}
+        result = reconcile(t, saved, [proof], deepcopy(edits))
+        row, = result["lines"]
+        self.assertEqual(result["edits"], edits)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual((row["ordered"], row["qty"], row["price"], row["amount"]),
+                         ("3", "3.6", "5.011111", "18.04"))
+        self.assertEqual(result["total"], result["paid"])
+        self.assertEqual(result, reconcile(t, saved, [proof], result["edits"]))
+
     def test_complete_history_requires_package_proof_and_actual_record(self):
         t,saved,items=records()
         proof=receipt(items,freight="2.50")

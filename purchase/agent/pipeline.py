@@ -6,13 +6,13 @@ from ..autocart import device_lock
 from ..checkout import require
 from ..device import Review
 from ..mobile import MobileShop
-from .cart import OrderCart, ItemCart, rows_data
+from .cart import OrderCart, ItemCart, incomplete_cart, rows_data
 from .catalog import Catalog
 from .checkpoint import task, event, item_state, save_item, transition
 from .harness import Harness
 from .intent import requirement, understand
 from .model import Model
-from .memory import experience, lookup
+from .memory import experience, lookup_many
 from .navigation import Navigator
 from .observation import Observer
 from .orchestrator import DecisionLoop, recent_options
@@ -21,6 +21,10 @@ from .recovery import Budget, WriteUncertain
 from .schemas import Phase
 from .trace import Trace
 from .stock import combined, remaining
+
+
+class FinalCartIssue(Review):
+    """初始门店及基线已核实，仅末次整车核对失败。"""
 
 
 def read_final_cart(cart):
@@ -48,8 +52,7 @@ class AgentPipeline:
         self.model = Model(host.model_config, host.model_config.key(host.advisor_key),
                            db=self.db, source=source)
         self.trace = Trace(host.root, self.db, source)
-        self.memories = {line["item_code"]:lookup(self.db,self.task,line["item_code"])
-                         for line in self.task["original"]["lines"]}
+        self.memories = lookup_many(self.db, self.task)
 
     def _line(self, cart, nav, row, shared):
         code = row["item_code"]
@@ -161,7 +164,14 @@ class AgentPipeline:
             self.report(4, "正在回读完整购物车，核对本单增量和原有商品")
             with self.db:
                 transition(self.db, self.source, Phase.AUDIT)
-            actual = read_final_cart(cart)
+            try:
+                actual = read_final_cart(cart)
+            except Review as exc:
+                if not (incomplete_cart(exc) or str(exc).startswith((
+                        "重读购物车时商品数量发生变化", "购物车顶部未确认", "购物车末尾未确认",
+                        "多个品项可能对应同一购物车商品", "购物车存在重复行"))):
+                    raise
+                raise FinalCartIssue(str(exc)) from exc
             if self.db.execute("SELECT 1 FROM agent_writes WHERE source=? AND status IN ('unknown','intent')",
                                (self.source,)).fetchone():
                 actual = cart.recover(actual)
@@ -171,5 +181,10 @@ class AgentPipeline:
             return cart, actual, differences
 
     def purchase(self, plan, store, lines):
-        from .audit import review_and_publish
-        return review_and_publish(self, store, lines, *self.shop(plan, store, lines))
+        from .audit import publish_cart_review, review_and_publish
+        try:
+            result = self.shop(plan, store, lines)
+        except FinalCartIssue as exc:
+            self.report(4, f"{exc}。已停止改车，保留本单加购记录，请人工核对。")
+            return publish_cart_review(self.db, self.source, store, lines, str(exc))
+        return review_and_publish(self, store, lines, *result)

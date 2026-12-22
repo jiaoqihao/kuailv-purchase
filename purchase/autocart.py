@@ -22,6 +22,7 @@ from . import cancellation
 from .mobile import MobileShop
 from .packing import Bundle, Pack, Product, automatic_choice, choices, clean, exact_name, matches_pack, suggestion
 from .plan import CATEGORIES, configured_store, fingerprint, local_stores, number
+from .product_rules import RICE, fixed_rice, title_issue
 
 
 @contextmanager
@@ -89,12 +90,67 @@ def _receipt(state: Progress, option: Bundle) -> list[dict]:
 
 
 def _order_search_terms(line):
+    if line.get("_fixed_rice"):
+        return RICE
     original = clean(line.get("original_query", line["query"]))
     terms = [term.strip() for term in original.split("/")]
     if len(terms) < 2 or any(len(re.findall(r"[\u4e00-\u9fff]", term)) < 2 for term in terms):
         return [line["query"]]
     size = clean(line.get("spec", "")).split("/")[0]
     return list(dict.fromkeys(term.removesuffix(size).strip() if size and term != size else term for term in terms))
+
+
+def _program_line(store, line):
+    """明确的原单品种优先于搜索词建议。只作用于自动选购。"""
+    if fixed_rice(line, store):
+        return dict(line, _fixed_rice=True, original_query="/".join(RICE), query=RICE[0])
+    if "水芹" in clean(line["name"]).replace(" ", ""):
+        return dict(line, original_query="水芹", query="水芹")
+    return line
+
+
+def _program_allowed(store, line, product):
+    # 同品模型的判断不能替代明确的品种及单袋重量要求。
+    if title_issue(line, product.name, store):
+        return False
+    if not line.get("_fixed_rice"):
+        return True
+    from .agent.packaging import parse_package
+    from .agent.unit_bridge import single_weight
+    try:
+        pack = parse_package(product.spec)
+        return bool(product.supplier.strip()) and single_weight(pack) and pack.convert("kg") == 25
+    except Review:
+        return False
+
+
+def _program_options(store, line, products, shop):
+    allowed = [p for p in products if _program_allowed(store, line, p)]
+    if not line.get("_fixed_rice"):
+        return choices(line, allowed, round_up=True, same_product=shop.same_product)
+    # 每条报价独立核对供应商、库存和整包数量。销量、等级和「最近买过」不挤掉低价固定款。
+    options = [bundle for p in allowed
+               for bundle in choices(line, [p], round_up=True, same_product=shop.same_product)]
+    return sorted(options, key=lambda b: (b.total, not b.bought, b.signature))
+
+
+def _preview_search(shop, store, line, automatic):
+    if not automatic:
+        products = shop.search(line["query"], line=None)
+        return products, choices(line, products), {}
+    line = _program_line(store, line)
+    if not line.get("_fixed_rice"):
+        products = shop.search(line["query"], line=line)
+        return products, _program_options(store, line, products, shop), {}
+    found, origins = {}, {}
+    for term in RICE:
+        for p in shop.search(term, line=dict(line, query=term), prefer_grade=False):
+            key = p.sku, p.sales
+            if key in found and found[key].price != p.price:
+                raise Review("同款商品在不同搜索结果中的包价不一致")
+            found[key], origins[key] = p, term
+    products = list(found.values())
+    return products, _program_options(store, line, products, shop), origins
 
 
 def _alternate_search(query):
@@ -216,7 +272,10 @@ class CartWorkflow:
             state = self.ledger.verify(key, request, cart.quantities, order_keys=self.order_keys)
             if state and state.done and skip_done:
                 return None
+            line = _program_line(store, line)
             if state and state.done and (confirmed := _confirmed_bundle(line, cart, state)):
+                if any(not _program_allowed(store, line, pack.product) for pack in confirmed.packs):
+                    raise Review("原有商品和指定品种或包装不符，保留原购物车，请人工核对")
                 report(4, "已核对原加购记录和购物车快照，保留已有份数")
                 return confirmed
             products = {}
@@ -254,17 +313,22 @@ class CartWorkflow:
                     sources[product_key] = (query, search_line, prefer_grade)
 
             for term in _order_search_terms(line):
-                collect(term, original)
+                collect(term, original, prefer_grade=not line.get("_fixed_rice"))
             selection_line = line
-            options = choices(selection_line, list(products.values()), round_up=True, same_product=shop.same_product)
-            if (line.get("best_effort") and not any(option.packs[0].product.supplier for option in options)
+            options = _program_options(store, selection_line, products.values(), shop)
+            if line.get("_fixed_rice") and not options:
+                raise Review("两款指定大米均未核实可购的25kg装，请人工核对")
+            if line["query"] == "水芹" and not options and not problem:
+                raise Review("未核实可购的水芹，禁止使用香芹或其他芹菜代替")
+            if (not line.get("_fixed_rice") and line.get("best_effort")
+                    and not any(option.packs[0].product.supplier for option in options)
                     and "/" in original and "大米" in original):
                 products.clear()
                 sources.clear()
                 selection_line = dict(line, original_query="大米")
                 report(3, f"{line['name']} · 优先品名未核对到可购商品，继续查找同类大米")
                 collect("东北大米25kg", "大米")
-                options = choices(selection_line, list(products.values()), round_up=True, same_product=shop.same_product)
+                options = _program_options(store, selection_line, products.values(), shop)
             fallback_query = selection_line.get("original_query", original)
             alternate = _alternate_search(fallback_query) if line.get("best_effort") and not state else None
             if fallback_query == "大米" and selection_line is not line:
@@ -279,7 +343,7 @@ class CartWorkflow:
                         continue
                     selection_line = dict(line, original_query=match_query)
                     collect(term, match_query)
-                    options = choices(selection_line, list(products.values()), round_up=True, same_product=shop.same_product)
+                    options = _program_options(store, selection_line, products.values(), shop)
                     continue
                 selected, reason = automatic_choice(selection_line, options)
                 if not selected:
@@ -289,7 +353,7 @@ class CartWorkflow:
                         continue
                     raise Review(reason)
                 option = options[0]
-                report(3, reason)
+                report(3, "指定大米按可购25kg装比价，优先低价" if line.get("_fixed_rice") else reason)
                 try:
                     return self._apply_option(key, request, state, line, option, query, sources, report)
                 except Review as exc:
@@ -300,7 +364,7 @@ class CartWorkflow:
                     for pack in option.packs:
                         products.pop((pack.product.sku, pack.product.sales))
                     query = ""
-                    options = choices(selection_line, list(products.values()), round_up=True, same_product=shop.same_product)
+                    options = _program_options(store, selection_line, products.values(), shop)
             if problem:
                 raise problem
             raise Review("搜索前 10 条里没有读到可加购的同类商品")
@@ -438,8 +502,7 @@ class CartWorkflow:
             state = self.ledger.verify(key, request_hash(store, line), cart.quantities)
             if state and state.done and not resume_cart:
                 return {"status": "already", "message": "已处理过该订单行，购物车数量与上次回读一致"}
-            products = shop.search(line["query"], line=line if automatic else None)
-            options = choices(line, products, round_up=automatic, same_product=shop.same_product)
+            products, options, _ = _preview_search(shop, store, line, automatic)
             comparison = _price_list(options)
             before = cart.quantities
             cart = shop.cart({p.supplier for p in products if p.supplier})
@@ -493,7 +556,7 @@ class CartWorkflow:
                         supplied=number(Decimal(amount.numerator) / Decimal(amount.denominator)),
                     )
                     for option in eligible
-                    for amount in [option.supplied(line["unit"])]
+                    for amount in [option.supplied_for(line) if automatic else option.supplied(line["unit"])]
                 ],
                 "selected": selected,
                 "receipt": _receipt(state, eligible[0]) if state else [],
@@ -529,12 +592,19 @@ class CartWorkflow:
             if state and state.done:
                 return {"status": "already", "message": "该行已完成"}
             # 重新搜索，不能使用预览时的旧位置或旧价格。
-            current = shop.search(line["query"], line=line if draft.automatic else None)
-            if _price_list(choices(line, current, round_up=draft.automatic, same_product=shop.same_product)) != draft.comparison:
+            _, current, origins = _preview_search(shop, store, line, draft.automatic)
+            if _price_list(current) != draft.comparison:
                 raise Review("商品价格、购买标记或库存已变化，请重新预览")
             target = next(
                 p.product for p in option.packs if cart.quantities.get(p.product.sku, 0) < p.count
             )
+            query = line["query"]
+            if draft.automatic:
+                search_line = _program_line(store, line)
+                query = origins.get((target.sku, target.sales), search_line["query"])
+                if origins and query != RICE[-1] and target not in shop.search(
+                        query, line=dict(search_line, query=query), prefer_grade=False):
+                    raise Review("重新定位时已核价的指定大米发生变化")
 
             def reserve():
                 if draft.expires <= time.monotonic():
@@ -543,7 +613,7 @@ class CartWorkflow:
                 shop.evidence.update(self.ledger.evidence([draft.key]))
 
             try:
-                shop.add_one(line["query"], target, reserve)
+                shop.add_one(query, target, reserve)
             except RuntimeError:
                 # 若点击的响应丢失但手机仍可读，通过实际购物车判定结果。
                 saved = self.ledger.get(draft.key)

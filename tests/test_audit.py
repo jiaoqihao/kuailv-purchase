@@ -66,6 +66,18 @@ class AuditTests(TestCase):
         self.assertEqual(self.p.phone.counts[self.p.extra.sku], 1)
         self.assertEqual(self.p.db.execute("SELECT stage FROM purchase_runs").fetchone(), ("cart_ready",))
 
+    def test_estimated_quantity_needs_individual_review(self):
+        from purchase.agent.checkpoint import item_state, save_item
+        selected = item_state(self.p.db, self.p.source, "01")["selected"]
+        selected.update(estimated=True,warning="按包装估算，需核实")
+        save_item(self.p.db,self.p.source,"01",Phase.ADD,selected=selected)
+        data = self.publish()
+        self.assertFalse(data["reviews"]["01"]["accepted"])
+        with self.assertRaisesRegex(Review, "估算"):
+            self.command("accept-all")
+        self.command("extra")
+        self.assertEqual(self.command("accept"), Phase.PAYMENT)
+
     def test_review_is_per_line_and_allows_manual_ownership(self):
         self.verdict["status"] = "品牌替代"
         self.publish()

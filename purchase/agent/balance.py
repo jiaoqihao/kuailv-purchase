@@ -49,7 +49,8 @@ def balance_document(host, source, payload, debit, report):
             chosen=choose_receipts(db,source,[receipt["reference"]],automatic=True)
             data=reconcile(t,saved,chosen)
             packs=saved["packs"]
-            require(not data["problems"] and len(receipt["items"])==len(packs) and not receipt["needs_allocation"],
+            require(not data["problems"] and not any(v.get("gift") for v in receipt["items"])
+                    and len(receipt["items"])==len(packs) and not receipt["needs_allocation"],
                     "成交归属、拆单或优惠待核实")
             for p in packs:
                 found=[v for v in receipt["items"] if norm(p["name"])==norm(v["name"]) and

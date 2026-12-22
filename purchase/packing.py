@@ -15,6 +15,7 @@ from .cards import CardLocation, PACK_UNIT, pack_measurement
 from .matching import Offer, pack_size
 from .piece_counts import check_pieces
 from .plan import CATEGORIES, fingerprint, number
+from .product_rules import rice_name
 
 
 def clean(text: str) -> str:
@@ -243,6 +244,8 @@ def matches_quality(line: dict, quality: str) -> bool:
 
 
 def matches(line: dict, name: str, quality: str) -> bool:
+    if line.get("_fixed_rice"):
+        return bool(rice_name(name))
     if not matches_quality(line, quality):
         return False
     query = clean(line.get("original_query", line["query"]))
@@ -270,6 +273,7 @@ def matches(line: dict, name: str, quality: str) -> bool:
         if re.fullmatch(aliases[query] + r"\s*(?:/?\d+(?:\.\d+)?\s*(?:g|kg|克|斤|个)(?:/袋)?)?", plain, re.I):
             return True
     category = {
+        "水芹": r"(?:本地|新鲜)?水芹(?:菜)?(?:\(自加工\))?",
         "苹果": r"(?:(?:山西|陕西|洛川|烟台|山东)?(?:冰糖心|红富士)?苹果|红富士(?:\d+-\d+果|\(小\))?)",
         "鸡蛋": r"鲜?鸡蛋(?: [红粉]壳黄心 中码 箱装)?",
         "黄瓜": r"黄瓜(?:\(自加工\)|\(青瓜\))?",

@@ -1,5 +1,4 @@
 """付款后一键回填：自动选回执，内置 LLM 匹配原单需求与实际成交，确认后回填商龙。"""
-from copy import deepcopy
 
 from ..checkout import require
 from ..device import Review
@@ -7,6 +6,7 @@ from .checkpoint import task, event, order_source
 from .recordbook import saved_cart, load_receipts, selectable, overlaps
 from .reconciliation import latest, edit, approve
 from .schemas import Phase
+from .receipt_matching import apply_mapping, order_matches, model_fields, pending, validate_mapping
 
 
 def _ticket(db, source):
@@ -16,7 +16,7 @@ def _ticket(db, source):
 
 
 def pick_receipts(db, source):
-    """只选系统已判定 eligible 的成交记录；多个不重叠的已付记录视为拆单。"""
+    """核实可用凭据。多笔独立成交由采购员选择，只有同一主单的子单可自动合并。"""
     t = task(db, source)
     saved = saved_cart(db, source)
     eligible = []
@@ -33,110 +33,106 @@ def pick_receipts(db, source):
         if not any(overlaps(receipt, other) for other in chosen):
             chosen.append(receipt)
     require(chosen, "已付款成交记录存在重叠，无法自动选择")
+    if len(chosen) > 1:
+        parent = chosen[0].get("parent")
+        require(parent and all(r.get("parent") == parent for r in chosen),
+                "找到多笔独立成交，请勾选本次购买的订单并按所选订单对账")
     return [receipt["reference"] for receipt in chosen]
-
-
-def _match_fields(data):
-    return {
-        "原单需求": [dict(code=line["code"], name=line["name"], unit=line["unit"], qty=line["qty"],
-                       spec=line.get("spec", "")) for line in data["lines"]],
-        "成交明细": [dict(key=a["key"], name=a["item"]["name"], spec=a["item"].get("spec", ""),
-                         count=a["item"].get("count"), amount=a.get("net"),
-                         note="、".join(a.get("changes", []))[:80]) for a in data["actual"]],
-    }
-
-
-def validate_mapping(result, data):
-    items = {a["key"]: a for a in data["actual"]}
-    codes = {line["code"] for line in data["lines"]}
-    rows = result.get("matches")
-    require(isinstance(rows, list) and len(rows) == len(items),
-            "模型匹配条数与成交明细不一致")
-    out = {}
-    for row in rows:
-        require(isinstance(row, dict) and isinstance(row.get("key"), str)
-                and row["key"] in items and row["key"] not in out,
-                "模型返回了无效或重复的成交行")
-        code = row.get("code")
-        if code in ("", None): code = None
-        require(code is None or (isinstance(code, str) and code in codes),
-                "模型返回了不存在的原品项编码")
-        out[row["key"]] = code
-    require(set(out) == set(items), "模型遗漏了成交行")
-    missing = result.get("unpurchased", [])
-    require(isinstance(missing, list) and all(isinstance(x, str) and x in codes for x in missing),
-            "模型返回的漏买品项无效")
-    return out
-
-
-def _apply_mapping(data, mapping):
-    edits = deepcopy(data["edits"])
-    for a in data["actual"]:
-        row = edits.setdefault(a["key"], {"allocations": [], "exclude": False})
-        code = mapping.get(a["key"])
-        if code is None:
-            row["allocations"] = []
-            row["exclude"] = True
-        else:
-            row["allocations"] = [dict(code=code, count=str(a["item"].get("count")),
-                                       amount=str(a.get("net")), equivalent=False)]
-            row["exclude"] = False
-    return edits
 
 
 def _model(host, source):
     from .model import Model
-    model = Model(host.model_config, host.model_config.key(host.advisor_key),
-                  db=host.db, source=source)
+    key = host.model_config.key(host.advisor_key)
+    if not key:
+        hint = ("在「多模态模型与智能复核」填写并保存 DeepSeek API Key"
+                if host.model_config.provider == "deepseek" else "配置兼容接口 KUAILV_AGENT_API_KEY 并重启")
+        raise Review("本地匹配已完成，仍有未分配的商品。请人工核对或" + hint + "，再点「仅自动对账」")
+    model = Model(host.model_config, key, db=host.db, source=source)
     model.begin("@reconcile")
     return model
 
 
-def auto_advance(host, order, report):
-    """继续自动完成：选成交 → LLM 匹配 → 确认 → 申请并执行商龙回填。"""
+def _save_matches(db, order, source, current, ticket, mapping, method):
+    edits = apply_mapping(current["data"], mapping)
+    if edits == current["data"]["edits"]:
+        return current
+    # edit 同时校验页面票据和原对账版本。模型返回后不再重新取票据覆盖人工修改。
+    version = edit(db, order, ticket, edits=edits, version=current["version"])
+    updated = latest(db, source)
+    require(updated and updated["version"] == version, "对账已更新，请刷新核对")
+    with db:
+        event(db, source, "成交归属匹配", dict(method=method, version=version,
+              matched=sum(code is not None for code in mapping.values())))
+    return updated
+
+
+def reconcile_pending(host, order, current, report):
+    """只补齐空行。每次匹配都重新核对真实成交数量、包装和金额。"""
+    db, source = host.db, order_source(order)
+    data = current["data"]
+    if not pending(data):
+        return current, []
+    current_task = task(db, source)
+    matches, substitutions = order_matches(db, current_task, data)
+    if matches:
+        report(5, f"已在本地匹配 {len(matches)} 个成交品项，正在核算包装与净实付")
+        current = _save_matches(db, order, source, current, _ticket(db, source), matches, "本地")
+    data = current["data"]
+    remaining = {f"R{i}": row for i, row in enumerate(pending(data), 1)}
+    if remaining:
+        require(all(row["net"] not in (None, "") for row in remaining.values()),
+                "存在未分摊净额的成交行，请先核对优惠后的实付金额")
+        ticket = _ticket(db, source)
+        model = _model(host, source)
+        report(5, f"正在用模型核对剩余 {len(remaining)} 个品项，已分配的商品保持不变")
+        fields = model_fields(data, remaining)
+        mapping = model.ask("receiptmatch", fields,
+                            validate=lambda value: validate_mapping(value, data, remaining,
+                                                                   store=current_task["original"].get("store")),
+                            thinking=True, max_tokens=4000)
+        current = _save_matches(db, order, source, current, ticket, mapping, "模型")
+        substitutions.extend(row["item"]["name"] for row in remaining.values() if mapping.get(row["key"]))
+    return current, substitutions
+
+
+def auto_advance(host, order, report, *, preview=False):
+    """预览只保存对账分配。只有明确的一键回填请求才可进入发货流程。"""
     from .checkpoint import transition
     from .settlement import request_shipping, run_paid
     db, source = host.db, order_source(order)
     try:
         t = task(db, source)
+        if preview:
+            require(t["phase"] == Phase.DIFFERENCES, "仅未确认的成交差异可重新对账")
         if t["phase"] == Phase.SELECT:
             refs = pick_receipts(db, source)
             report(5, "已自动选择成交订单：" + "、".join(refs) + "；正在核对实际成交内容")
-            event(db, source, "自动选择成交订单", refs)
-            edit(db, order, _ticket(db, source), refs=refs)
+            with db:
+                event(db, source, "自动选择成交订单", refs)
+                edit(db, order, _ticket(db, source), refs=refs)
         current = latest(db, source)
         require(current, "自动回填缺少对账结果")
         if not current.get("confirmed"):
-            for attempt in range(3):
-                data = current["data"]
-                if not data["problems"]: break
-                require(all(a.get("net") is not None for a in data["actual"]), "存在未分摊净额的成交行，无法自动匹配")
-                report(5, "正在用内置模型匹配原单需求与实际成交" if attempt == 0 else "模型匹配未通过，再次核对归属")
-                model = _model(host, source)
-                fields = _match_fields(data)
-                if attempt: fields["上次对账问题"] = data["problems"][:20]
-                mapping = model.ask("receiptmatch", fields, validate=lambda result: validate_mapping(result, data),
-                                    thinking=True, max_tokens=4000)
-                edits = _apply_mapping(data, mapping)
-                report(5, "模型已判定成交归属，正在重新计算数量与含税单价")
-                edit(db, order, _ticket(db, source), edits=edits, version=current["version"])
-                current = latest(db, source)
-                if current["data"]["problems"] and any(
-                        "每袋" in p or "每包" in p or "包装" in p for p in current["data"]["problems"]):
-                    # 若单位为包装件与斤/瓶的换算，确认包装对应关系后再计入。
-                    for row in edits.values():
-                        for part in row.get("allocations", []): part["equivalent"] = True
-                    edit(db, order, _ticket(db, source), edits=edits, version=current["version"])
-                    current = latest(db, source)
-            if current["data"]["problems"]:
-                raise Review("自动回填未完成：" + "；".join(current["data"]["problems"][:3]))
-            ticket = _ticket(db, source)
-            approve(db, order, ticket, current["version"], current["digest"])
-            current = latest(db, source)
+            current, substitutions = reconcile_pending(host, order, current, report)
+            data = current["data"]
+            if data["problems"]:
+                raise Review("；".join(data["problems"][:3]))
+            require(any(line["allocations"] for line in data["lines"]),
+                    "没有成交商品匹配原单，请核对所选订单和商品归属，不能自动按全单零采购发货")
+            if preview or substitutions:
+                message = (f"已预填 {len(substitutions)} 项可能的替代商品。" if substitutions else "")
+                message += "对账已计算，尚未发货。请核对实购归属、数量和金额后确认。"
+                with db:
+                    require(task(db, source)["phase"] == Phase.DIFFERENCES, "订单已更新")
+                    transition(db, source, Phase.DIFFERENCES, message)
+                return "awaiting_confirmation", message
+            approve(db, order, _ticket(db, source), current["version"], current["digest"])
+        require(not preview, "仅对账请求不能发货")
         request_shipping(db, order, _ticket(db, source), current["version"], current["digest"])
     except (Review, ValueError, RuntimeError) as exc:
         phase = task(db, source)["phase"]
-        if phase in {Phase.SELECT, Phase.MATCH} or (phase == Phase.DIFFERENCES and not (latest(db, source) or {}).get("confirmed")):
-            with db: transition(db, source, Phase.DIFFERENCES, "自动回填未完成：" + str(exc)[:300])
+        if phase in {Phase.SELECT, Phase.DIFFERENCES}:
+            with db:
+                transition(db, source, phase, "对账待核对：" + str(exc)[:300])
         raise
     return run_paid(host, order, report)

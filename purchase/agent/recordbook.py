@@ -56,7 +56,31 @@ def legacy_task(db, source, store, saved, order, created):
     return t
 
 
-def declare(db, order, ticket):
+def _record_auto_fill(db, source, at):
+    # 只授权当前操作版本。重读、改选或重新对账后不能沿用早先的一键申请。
+    event(db, source, "一键回填申请", {"at": at, "version": task(db, source)["version"]})
+
+
+def mark_preview(db, source):
+    """调用方在选单或手动重试的同一事务中登记。只授权试算当前版本。"""
+    transition(db, source, Phase.DIFFERENCES, "正在自动对账，本次不会提交发货")
+    event(db, source, "仅自动对账申请", {"version": task(db, source)["version"]})
+
+
+def request_auto_fill(db, order, ticket, *, preview=False):
+    allowed = {Phase.DIFFERENCES} if preview else {Phase.SELECT, Phase.DIFFERENCES, Phase.VERIFIED}
+    source, _, _, stage, _, _, t = authorize(db, order, ticket, allowed)
+    require(stage == "cart_ready", "发货状态待核实，请勿重复提交")
+    with db:
+        rotate(db, source, ticket)
+        require(task(db, source)["version"] == t["version"], "订单已更新，请刷新后核对")
+        if preview:
+            mark_preview(db, source)
+        else:
+            _record_auto_fill(db, source, stamp())
+
+
+def declare(db, order, ticket, *, one_click=False):
     source, store, saved, stage, created, confirmed, t = authorize(db,order,ticket)
     require(not confirmed, "订单已结束")
     if stage == "cart_shipped":
@@ -77,6 +101,8 @@ def declare(db, order, ticket):
         transition(db,source,Phase.READING, "已收到人工付款声明，准备读取快驴订单详情")
         event(db,source,"人工付款声明",dict(at=at,signature=saved["signature"],
               original=fingerprint(task(db,source)["original"]), preview=fingerprint(saved)))
+        if one_click:
+            _record_auto_fill(db, source, at)
     return True
 
 

@@ -108,7 +108,7 @@ class Catalog:
                 previous = old.get("observations", []) if old else []
                 row.update(candidate_id=key, query=query or (old or {}).get("query", ""),
                            observations=previous + [{"query": query, "id": seen.id, "price": row["sale_price"]}])
-                if (old and self.trace and self.line.get("spec") and
+                if (old and self.trace and (self.line.get("spec") or self.line.get("unit") == "个") and
                         (old.get("photo") or {}).get("sha256") and
                         old["photo"]["sha256"]==(row.get("photo") or {}).get("sha256")):
                     detail=linked_details(self.trace,self.code,row)
@@ -117,7 +117,10 @@ class Catalog:
                         row["piece_labels"]=list(dict.fromkeys([*row.get("piece_labels",()),*detail["labels"]]))
                         if old.get("detail",{}).get("screen")!=detail["screen"]:
                             event(self.db,self.source,"核实包装详情",detail,self.code)
-                if not old or any(row.get(k) != old.get(k) for k in ("sale_price", "promotion","stock_evidence","purchase_label")):
+                if (not old or any(row.get(k) != old.get(k) for k in
+                                   ("sale_price", "promotion", "stock_evidence", "purchase_label")) or
+                        self.line.get("unit") == "个" and
+                        tuple(row.get("piece_labels") or ()) != tuple(old.get("piece_labels") or ())):
                     self.quoted = False
                     if old:
                         event(self.db, self.source, "报价变化", {"id": key, "before": old["sale_price"],
