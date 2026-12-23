@@ -5,6 +5,7 @@ from unittest import TestCase
 from PIL import Image
 
 from purchase.agent.catalog import Catalog
+from purchase.agent.cart import current_offer
 from purchase.agent.checkpoint import initialize
 from purchase.agent.identity import identifier, matches_row, same_product, same_title, substantiate
 from purchase.agent.observation import Observation
@@ -72,6 +73,22 @@ class IdentityTests(TestCase):
         self.catalog.collect(c, "苹果")
         self.assertFalse(self.catalog.short())
 
+    def test_same_card_title_and_tag_are_separated_using_its_sales_row(self):
+        card = offer(title="脐橙", pack="20斤", price="81.33", supplier="自营", sales="月售1000+")
+        seen = seen_offer(card)
+        original = seen.frame.nodes
+        tag = Node("脐橙", (880, 640, 965, 680), "TextView")
+        other_title = Node("脐橙", (345, 1050, 450, 1100), "TextView")
+        other_sales = Node("月售30+", (345, 1120, 495, 1160), "TextView")
+        nodes = (*original, tag, other_title, other_sales)
+        seen.frame = replace(seen.frame, page=replace(seen.frame.page, nodes=nodes))
+        card["evidence"] = list(range(len(original) + 1))
+        self.assertEqual(substantiate(seen, card)["title_index"], 0)
+        with self.assertRaisesRegex(Review, "标题未唯一定位"):
+            substantiate(seen, dict(card, evidence=[1, 2, 3, 4, 5, 6]))
+        with self.assertRaisesRegex(Review, "唯一的包装行"):
+            substantiate(seen, dict(card, monthly_sales="月售30+", evidence=[2, 3, 4, 5, 7, 8]))
+
     def test_control_reorder_no_grade_and_missing_supplier(self):
         c = dict(offer(supplier=""), quality="")
         o = seen_offer(c)
@@ -82,6 +99,20 @@ class IdentityTests(TestCase):
             with self.assertRaises(Review):
                 substantiate(o, k)
 
+    def test_post_click_can_recheck_same_offer_when_supplier_collapses(self):
+        original = offer(title="西红柿原包小果 普通", supplier="好菜源", price="9.2")
+        verified = substantiate(seen_offer(original), original)
+        after = seen_offer(dict(original, supplier=""))
+        self.assertEqual(current_offer(after, verified, after_click=True)["supplier"], "好菜源")
+        with self.assertRaisesRegex(Review, "商户没有观察证据"):
+            current_offer(after, verified)
+        changed = seen_offer(dict(original, supplier=""), price="9.8")
+        with self.assertRaisesRegex(Review, "整包价"):
+            current_offer(changed, verified, after_click=True)
+        after.image.paste("white", (0, 500, 250, 700))
+        with self.assertRaisesRegex(Review, "商品图"):
+            current_offer(after, verified, after_click=True)
+
     def test_never_infer_from_name_alone(self):
         a = offer(title="[品牌·甲]青苹果")
         row = CartRow("[甲]青苹果", "", "5斤", 2, Decimal("11.99"))
@@ -91,6 +122,15 @@ class IdentityTests(TestCase):
         self.assertFalse(matches_row(a, replace(row, price=Decimal("9")), clicked=True))
         self.assertFalse(matches_row(a, replace(row, supplier="乙店"), clicked=True))
         self.assertFalse(matches_row(a, replace(row, spec="6斤"), clicked=True))
+
+    def test_cart_display_packaging_name_requires_matching_receipt_evidence(self):
+        card = offer(title="油菜(中颗) 普通", pack="3斤", price="12.66", supplier="")
+        row = CartRow("油菜原包 普通", "", "3斤", 2, Decimal("12.66"))
+        self.assertTrue(matches_row(card, row, clicked=True))
+        self.assertFalse(matches_row(card, row))
+        for changed in (replace(row, name="油菜原包 优质"), replace(row, name="小白菜原包 普通"),
+                        replace(row, price=Decimal("10")), replace(row, spec="4斤")):
+            self.assertFalse(matches_row(card, changed, clicked=True))
 
     def test_exclude_unavailable_reference_and_ambiguity(self):
         seen = seen_offer(offer())

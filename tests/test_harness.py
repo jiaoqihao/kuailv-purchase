@@ -10,7 +10,7 @@ from purchase.agent.checkpoint import initialize
 from purchase.agent.harness import Harness, TOOLS, validate_command
 from purchase.agent.intent import requirement, understand
 from purchase.agent.model import Config
-from purchase.agent.navigation import Navigator
+from purchase.agent.navigation import Button, Navigator
 from purchase.agent.observation import Observer
 from purchase.agent.orchestrator import DecisionLoop
 from purchase.agent.recovery import Budget, BudgetExceeded
@@ -65,6 +65,21 @@ class HarnessTests(TestCase):
 
     def call(self, tool, **params):
         return self.h.call(dict(tool=tool, args=params, observation_id=self.h.seen.id))
+
+    def test_home_search_uses_input_hint_instead_of_two_search_buttons(self):
+        from purchase.android import Node
+        self.phone.state = "home"
+        seen = self.h.observe()
+        hint = Node("搜索想要的商品", (162,195,864,270), "TextView")
+        actions = (
+            Node("搜索", (867,195,1050,270), "TextView"),
+            Node("搜索", (865,108,1040,174), "TextView"),
+        )
+        nodes = (*seen.frame.nodes, *actions, hint)
+        seen.frame = replace(seen.frame, page=replace(seen.frame.page, nodes=nodes,
+                             texts=tuple(n.text for n in nodes)))
+        buttons = Navigator(self.shop).buttons(seen,{})
+        self.assertEqual([(b.kind,b.point) for b in buttons.values()], [("focus", hint.center)])
 
     def test_unauthorized_tools_missing_fields_stale_id_wrong_card_no_taps(self):
         seen = self.h.observe()
@@ -131,6 +146,30 @@ class HarnessTests(TestCase):
         self.assertEqual(self.db.execute(
             "SELECT count(*) FROM agent_events WHERE event='请求复查'").fetchone()[0],1)
 
+    def test_scanning_without_a_quote_switches_terms_and_then_leaves_the_item(self):
+        self.h.observe()
+        self.h.catalog = Mock(locked_id=None, selected=None, filled=set())
+        self.h.cart = Mock()
+        self.h.requirement["name"] = "客用餐-红豆"
+        self.h.seen.view.update(page="results", tools=["点击按钮"], buttons=[{"id": 1}])
+        self.h.buttons = {1: Button("focus", "搜索框", (1, 1))}
+        self.h.search_verified = True
+        self.h.nav.last_query = "红豆"
+        self.h.budget.searches.add("红豆")
+        loop = DecisionLoop(self.model, self.h, {"queries": ["红豆", "赤小豆"]}, {})
+        for _ in range(3):
+            self.assertIsNone(loop._navigation())
+        self.assertEqual(loop._navigation()["args"], {"button": 1})
+        self.h.seen.view.update(page="editor", tools=["输入文字"])
+        self.assertEqual(loop._navigation()["args"], {"text": "赤小豆"})
+        self.h.seen.view.update(page="results", tools=["点击按钮"])
+        self.h.nav.last_query = "赤小豆"
+        self.h.budget.searches.add("赤小豆")
+        for _ in range(3):
+            self.assertIsNone(loop._navigation())
+        self.assertIn("先处理下一项", loop._navigation()["review"])
+        self.assertFalse(self.phone.trace)
+
     def test_renew_search_plan_from_photos_without_changing_requirement(self):
         photo = Image.new("RGB",(50,50),"white")
         original = dict(name="点心",unit="盒",qty="8",spec="12个/盒")
@@ -149,6 +188,30 @@ class HarnessTests(TestCase):
         self.assertEqual(plan["queries"],["小点心","蒸点心"])
         self.assertNotIn("qty",plan)
         self.assertEqual(original["qty"],"8")
+
+    def test_stalled_search_switches_terms_and_can_use_verified_hot_dog_offer(self):
+        self.h.observe()
+        self.h.catalog = Mock(locked_id=None, selected=None, filled=set(), visible={})
+        self.h.cart = Mock()
+        self.h.requirement["name"] = "（补货）蛮香阁热狗香肠（早餐用）"
+        self.h.seen.view.update(page="results", tools=["点击按钮"], buttons=[{"id":1}])
+        self.h.buttons = {1: Button("focus", "搜索框", (1, 1))}
+        self.h.search_verified = True
+        self.h.nav.last_query = "蛮香阁热狗香肠"
+        self.h.budget.searches.add("蛮香阁热狗香肠")
+        loop = DecisionLoop(self.model, self.h, {"queries":["蛮香阁热狗香肠","热狗香肠"],
+                            "variety":"热狗香肠"}, {})
+        loop.problem = "模型返回的 JSON、字段或引用无效"
+        self.assertEqual(loop._recover()["args"], {"button":1})
+        self.assertIsNone(loop._recover())
+        self.h.catalog.visible["carton"] = {}
+        self.h.buttons[2] = Button("plus", "＋", (5, 5), candidate="carton")
+        self.h.comparison["quotes"] = [dict(candidate_id="carton", title="[蛮香阁]原味热狗香肠",
+            count=1, shortage=False, within=True, delta="0", unit_price="210", total="210",
+            warning="按原单每箱10袋折算")]
+        self.assertEqual(loop._recover()["selection"]["count"], 1)
+        self.h.comparison["quotes"][0]["blocked"] = "规格冲突"
+        self.assertIsNone(loop._fallback_offer())
 
     def test_hallucinated_card_control_transaction_or_hidden_target(self):
         self.phone.state = "results"

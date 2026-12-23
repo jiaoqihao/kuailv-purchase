@@ -1,6 +1,8 @@
 """模型从程序识别的本屏按钮中自主选择，程序自动提供可靠报价与断点。"""
 
+from decimal import Decimal
 from hashlib import sha256
+import re
 
 from ..device import Review
 from .checkpoint import event, save_item
@@ -9,7 +11,9 @@ from .harness import TOOLS, validate_command
 from .recovery import BudgetExceeded, WriteUncertain, compact
 from .stock import verify_partial
 from .photos import comparison
+from .identity import norm
 from .pricing import calculate
+from .receipt_matching import _name, _same_family
 
 
 def order_context(shared):
@@ -50,6 +54,104 @@ class DecisionLoop:
         self.unsubmitted=set()
         self.inspections = {}
         self.estimate_reminder = False
+        self.empty_pages = {}
+        self.return_to_search = set()
+        self.recovery_moves = set()
+
+    def _navigation(self, *, recovering=False):
+        """明确的搜索步骤走同一套控件复核。商品判断仍由模型完成。"""
+        h, obs = self.h, self.h.seen
+        if not h.catalog or not h.cart or not h._free_browsing() or self.problem and not recovering:
+            return None
+        page, tools = obs.view["page"], obs.view["tools"]
+        term = next((q for q in self.intent.get("queries", []) if q not in h.budget.searches), "")
+
+        def click(kinds):
+            choices = [i for i, button in h.buttons.items() if button.kind in kinds]
+            if len(choices) == 1:
+                return dict(observation_id=obs.id, tool="点击按钮", args={"button": choices[0]})
+            return None
+
+        if page == "editor":
+            if h.nav.typed:
+                return click({"submit", "keyboard"})
+            if term and "输入文字" in tools and len(h.budget.searches) < h.budget.config.searches:
+                return dict(observation_id=obs.id, tool="输入文字", args={"text": term})
+        if term and not self.searched and page in {"home", "cart", "results", "spec"} and not h.search_verified:
+            return click({"focus", "home", "tab"})
+        if recovering and term and page == "detail" and "返回" in tools:
+            return dict(observation_id=obs.id, tool="返回", args={})
+        if not h.search_verified or page not in {"results", "spec"}:
+            return None
+        term_now = h.nav.last_query
+        if not recovering and (any(not q.get("blocked") for q in h.comparison.get("quotes", []))
+                               or h.comparison.get("estimate_options")):
+            self.empty_pages.pop(term_now, None)
+            return None
+        self.empty_pages[term_now] = self.empty_pages.get(term_now, 0) + 1
+        if self.empty_pages[term_now] == 2:
+            h.cart.report(3, f"{h.requirement['name']} · 正在核实可购规格、净重和整包价")
+        if self.empty_pages[term_now] < 4 and not recovering:
+            return None
+        if term and len(h.budget.searches) < h.budget.config.searches:
+            change = click({"focus"})
+            if change:
+                h.cart.report(3, f"{h.requirement['name']} · 「{term_now}」未找到可核实报价，改搜「{term}」")
+                return change
+            if (term_now not in self.return_to_search and "滑动" in tools
+                    and "下" in obs.view.get("swipe_directions", ("上", "下"))):
+                self.return_to_search.add(term_now)
+                return dict(observation_id=obs.id, tool="滑动", args={"direction": "下"})
+        if not recovering:
+            return dict(observation_id=obs.id, review=f"「{term_now}」多次查看仍无可核实报价，保留已购商品，先处理下一项。")
+        return None
+
+    def _fallback_offer(self):
+        """模型无法继续时，只接手能从当前标题和原单确认是同类商品的实时加号。"""
+        h = self.h
+        if not h.cart or not h.catalog or not h._free_browsing() or not h.search_verified:
+            return None
+        names = [_name(v).split("(", 1)[0] for v in (
+            h.requirement.get("name", ""), self.intent.get("food", ""), self.intent.get("variety", ""))]
+        names = [n for n in names if len(n) >= 2]
+        buttons = {b.candidate:i for i,b in h.buttons.items() if b.kind == "plus"}
+        options = []
+        for q in h.comparison.get("quotes", []):
+            key = q["candidate_id"]
+            if q.get("blocked") or key not in buttons or key not in h.catalog.visible:
+                continue
+            title = re.sub(r"^(?:\[[^]]+\]|【[^】]+】)|\d+(?:\.\d+)?(?:kg|g|克|斤)(?:/袋)?$", "", _name(q["title"]))
+            title = title.removeprefix("原味").split("(", 1)[0]
+            if any(_same_family(title, n) for n in names):
+                options.append(q)
+        if not options:
+            return None
+        brands = [norm(b) for b in self.intent.get("brands", []) if norm(b)]
+
+        def rank(q):
+            exact_brand = not brands or any(b in norm(q["title"]) for b in brands)
+            whole_case = h.requirement.get("unit") in {"箱", "件"} and q.get("size") == "1"
+            return (q["shortage"], not q["within"], not exact_brand, abs(Decimal(q["delta"])),
+                    h.requirement.get("unit") in {"箱", "件"} and not whole_case,
+                    Decimal(q["unit_price"]), Decimal(q["total"]))
+
+        q = min(options, key=rank)
+        difference = ("品牌替代" if brands and not any(b in norm(q["title"]) for b in brands)
+                      else "包装替代" if q.get("warning") else "数量偏差" if Decimal(q["delta"]) else "同品异名")
+        return dict(observation_id=h.seen.id, tool="点击按钮", args={"button":buttons[q["candidate_id"]]},
+                    selection=dict(candidate_id=q["candidate_id"], count=q["count"], difference=difference,
+                                   reason="已核实同类商品、包装、实时报价和加号，按可购份数选购，差异留在付款前清单"))
+
+    def _recover(self):
+        cmd = self._fallback_offer() or self._navigation(recovering=True)
+        if not cmd:
+            return None
+        key = (self.h.nav.last_query, self.h.nav.typed, cmd["tool"], encode(cmd["args"]),
+               cmd.get("selection", {}).get("candidate_id"))
+        if key in self.recovery_moves:
+            return None
+        self.recovery_moves.add(key)
+        return cmd
 
     def _next(self):
         h, obs = self.h, self.h.seen
@@ -98,7 +200,7 @@ class DecisionLoop:
                 context["comparison"].pop("estimate_options", None)
             elif not h.catalog.selected:
                 context["preferred_on_screen"] = [q["candidate_id"] for q in quotes
-                    if q["candidate_id"] in h.catalog.visible and q.get("repeat_source")
+                    if q["candidate_id"] in h.catalog.visible and q.get("repeat_preferred")
                     and q.get("quantity_preferred") and not q.get("shortage") and not q.get("blocked")]
             if self.intent.get("fixed_products"):
                 context["remaining_fixed_searches"] = [q for q in self.intent["fixed_products"]
@@ -109,11 +211,12 @@ class DecisionLoop:
                                     {"package_info","photos"}} if h.catalog.selected else None)
             context["locked_id"] = getattr(h.catalog, "locked_id", None)
             if h.search_verified and not h.catalog.selected:
-                valid={q["candidate_id"] for q in [*quotes,*h.comparison.get("estimate_options",[])]
-                       if not q.get("blocked")}
-                keys=sorted(h.catalog.cards,key=lambda k:(k not in h.catalog.visible,k not in valid))
-                cards=[h.catalog.cards[k] for k in keys if k in valid or k in h.catalog.visible]
-                index, images = comparison(h.trace, cards)
+                valid = [q["candidate_id"] for q in [*quotes, *h.comparison.get("estimate_options", [])]
+                         if not q.get("blocked")]
+                keys = dict.fromkeys([*(k for k in valid if k in h.catalog.visible),
+                                     *h.catalog.visible, *valid])
+                cards = [h.catalog.cards[k] for k in keys]
+                index, images = comparison(h.trace, cards, limit=4)
                 h.catalog.photo_index=index
                 obs.view["photographed"]=[k for p in index for k in p["candidate_ids"]]
                 context["product_images"]=index
@@ -121,15 +224,15 @@ class DecisionLoop:
                     images=[obs.image]
                     context["image_hint"]="当前列表原图，按卡片位置比较外观。可展开规格以取得商品图和报价。"
         role = "recovery" if self.problem else "buyer"
-        complex_choice = bool(h.catalog and h.catalog.visible and not h.catalog.selected)
-        return self.model.ask(role, context, images=images, thinking=bool(self.problem or complex_choice),
-                              validate=lambda obj: validate_command(obj, obs), max_tokens=2600)
+        return self.model.ask(role, context, images=images, thinking=bool(self.problem and view["page"] == "detail"),
+                              validate=lambda obj: validate_command(obj, obs), max_tokens=1600)
 
     def run(self):
         h = self.h
         while not h.complete:
-            h.budget.next()
+            h.budget.next(check_stale=False)
             step = None
+            obs = None
             try:
                 if not h.seen:
                     h.observe()
@@ -144,10 +247,18 @@ class DecisionLoop:
                 elif not self.problem:
                     h.budget.stale = 0
                 self.last_screen = screen
+                recovery = self._recover() if self.problem else None
+                if recovery:
+                    h.budget.stale = 0
                 h.budget.check()
-                cmd = self._next()
-                if hasattr(h, "recover_navigation"):
+                direct = recovery or self._navigation()
+                if direct and "review" in direct:
+                    return h.call(direct)
+                cmd = direct or self._next()
+                if not direct and hasattr(h, "recover_navigation"):
                     cmd = h.recover_navigation(cmd)
+                if "review" in cmd and not direct:
+                    cmd = self._fallback_offer() or cmd
                 if "review" in cmd:
                     if (h.search_verified and h.comparison.get("estimate_options") and not self.estimate_reminder
                             and any(x in cmd["review"] for x in ("件数", "个数", "按个", "包装数量", "缺少报价"))):
@@ -232,4 +343,6 @@ class DecisionLoop:
                     event(h.db, h.source, "异常恢复", {"problem": self.problem, "last": h.previous}, h.code)
                 if any(word in self.problem for word in ("门店变化", "门店不明", "手机连接", "设备已变更", "前台应用")):
                     raise Review(self.problem) from None
+                if obs is None:
+                    h.budget.check()
         return h.last_result

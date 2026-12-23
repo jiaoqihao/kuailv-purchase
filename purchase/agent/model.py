@@ -29,9 +29,9 @@ from .schemas import encode
 
 PROMPTS = Path(__file__).with_name("prompts")
 DEFAULT_BUYER_PROMPT = (
-    "符合原单用途、品种和指定规格时，优先同店人工换购及真实买过的商品，再看快驴「最近买过」。"
-    "尽量买足原订量，按个订购可以按袋估算，注明依据并交人工核实。\n"
-    "结合商品图片核对品种、外观和包装。客用餐优先优质款，员工餐优先普通款。"
+    "物美价廉优先。先确认用途、品质和必要规格，合适的商品里优先最近买过、价格接近最低价的款，"
+    "其余选单位价低、能买够的整包。客用餐优先优质款，员工餐优先普通款。"
+    "少量差异记在付款前清单，找不到可信报价就换词，仍没有就留待复核。"
 )
 PROMPT_LIMIT = 4000
 SENSITIVE = re.compile(r'(?i)(?:api[_-]?key|password|Authorization|supplier-login\.dpapi|sk-[a-z0-9_-]{15,})')
@@ -165,6 +165,8 @@ class Model:
             raise Review("模型角色未授权")
         system = SYSTEM + "\n" + ((PROMPTS / (role + ".md")).read_text("utf-8")
                                   if role != "test" else '识别图片的纯色。只输出 {"color":"red|blue|green|yellow"}。')
+        if role == "recovery":
+            system += "\n" + (PROMPTS / "buyer.md").read_text("utf-8")
         if role in {"buyer", "recovery"}:
             system += "\n" + (PROMPTS / "units.md").read_text("utf-8")
         if self.db is not None and role in {"intent", "buyer", "recovery", "reviewer", "reselect"}:

@@ -250,8 +250,9 @@ test('声明付款只读成交记录，核对归属及发货后继续同店下�
    await page.reload();
    const panel=page.locator('#manualCarts'), confirm=panel.getByRole('button',{name:'我已付款'});
    await confirm.waitFor();
-   assert.match(await panel.innerText(),/加购完成，可以人工付款/);
+   assert.match(await panel.innerText(),/等待人工付款/);
    assert.match(await panel.innerText(),/EXAMPLE/);
+   await panel.getByText('查看加购记录',{exact:true}).click();
    assert.match(await panel.getByRole('table',{name:'加购明细'}).innerText(),/5\.23/);
    assert.equal(await page.locator('#orders .orderTable>thead th').count(),6);
    await page.locator('#history .eventTable').waitFor();

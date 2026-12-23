@@ -1,5 +1,6 @@
 """智能体采购入口。手机受单设备锁约束，业务状态由 SQLite 持久化。"""
 
+from dataclasses import replace
 import time
 
 from ..autocart import device_lock
@@ -10,7 +11,7 @@ from .cart import OrderCart, ItemCart, incomplete_cart, rows_data
 from .catalog import Catalog
 from .checkpoint import task, event, item_state, save_item, transition
 from .harness import Harness
-from .intent import requirement, understand
+from .intent import refresh_queries, requirement, understand
 from .model import Model
 from .memory import experience, lookup_many
 from .navigation import Navigator
@@ -54,16 +55,21 @@ class AgentPipeline:
         self.trace = Trace(host.root, self.db, source)
         self.memories = lookup_many(self.db, self.task)
 
-    def _line(self, cart, nav, row, shared):
+    def _line(self, cart, nav, row, shared, *, retrying=False):
         code = row["item_code"]
         original = requirement(cart.store, row)
-        budget = Budget(self.model.config)
+        config = self.model.config
+        if retrying:
+            config = replace(config, seconds=min(config.seconds, 95), turns=min(config.turns, 16))
+        budget = Budget(config)
         self.model.begin(code)
         prior = item_state(self.db, self.source, code)
         memory = self.memories.get(code, [])
         save_item(self.db, self.source, code, Phase.INTENT)
         intent = prior.get("intent") or understand(self.model, original, memory)
         intent = {k: v for k, v in intent.items() if k not in {"prior_problem", "resume"}}
+        if not intent.get("fixed_products") and "水芹" not in original["name"]:
+            intent = refresh_queries(intent, original)
         save_item(self.db, self.source, code, Phase.SEARCH, intent=intent)
         while True:
             prior = item_state(self.db, self.source, code)
@@ -118,7 +124,7 @@ class AgentPipeline:
         require(item.done or item.replan, result.get("review", "待人工核对"))
         return result
 
-    def shop(self, plan, store, lines, *, only=None, expected_baseline=None):
+    def shop(self, plan, store, lines, *, only=None, expected_baseline=None, read_back=True):
         """选购阶段仅在门店核对后操作，保留接管前的所有既有商品。"""
         require(not self.task["takeover"] and not self.task["declared"], "本单已经交给人工处理")
         self.trace.prune()
@@ -135,7 +141,8 @@ class AgentPipeline:
                 check_same(expected_baseline,[r for r in cart.current.rows if r.sku in
                            {old.sku for old in expected_baseline}])
             shared = {"requirements": [requirement(store, line) for line in lines], "selected": {}}
-            for index, row in enumerate(lines, 1):
+            steps = [(index, row, False) for index, row in enumerate(lines, 1)]
+            for index, row, retrying in steps:
                 code = row["item_code"]
                 known = item_state(self.db, self.source, code)
                 state = cart.ledger.get(cart.keys[code])
@@ -146,21 +153,32 @@ class AgentPipeline:
                     continue
                 if only and code not in only:
                     continue
-                self.report(3, f"智能体选购 {index}/{len(lines)} · {row['name']}")
+                self.report(3, f"{'复搜未购' if retrying else '智能体选购'} {index}/{len(lines)} · {row['name']}")
                 started = time.monotonic()
                 try:
                     shared["cart"] = rows_data(cart.current)
-                    shared["selected"][code] = self._line(cart, nav, row, shared)
+                    shared["selected"][code] = self._line(cart, nav, row, shared, retrying=retrying)
                 except (ValueError, RuntimeError) as exc:
                     save_item(self.db, self.source, code, Phase.PAUSE, message=str(exc))
                     self.report(3, f"{row['name']} · {exc}")
                     if isinstance(exc, WriteUncertain) or any(term in str(exc) for term in
                             ("门店变化", "门店不明", "门店与", "设备已变更", "前台应用", "门店地址", "USB")):
                         break
+                    if not retrying and code not in cart.cards and any(term in str(exc) for term in
+                            ("报价", "没有进展", "未找到", "缺货", "待人工核对", "时间预算", "决策轮数")):
+                        steps.append((index, row, True))
                 finally:
                     with self.db:
                         event(self.db, self.source, "单品用时", {"seconds": round(time.monotonic()-started, 2)}, code)
                         experience(self.db,self.source,code)
+            if not read_back:
+                if not self.db.execute("SELECT 1 FROM agent_writes WHERE source=? AND status IN ('unknown','intent')",
+                                       (self.source,)).fetchone():
+                    try:
+                        shop.open_cart()
+                    except Review as exc:
+                        self.report(4, f"未能返回快驴购物车 · {exc}")
+                return cart, cart.current, cart.differences(cart.current)
             self.report(4, "正在回读完整购物车，核对本单增量和原有商品")
             with self.db:
                 transition(self.db, self.source, Phase.AUDIT)
@@ -181,10 +199,6 @@ class AgentPipeline:
             return cart, actual, differences
 
     def purchase(self, plan, store, lines):
-        from .audit import publish_cart_review, review_and_publish
-        try:
-            result = self.shop(plan, store, lines)
-        except FinalCartIssue as exc:
-            self.report(4, f"{exc}。已停止改车，保留本单加购记录，请人工核对。")
-            return publish_cart_review(self.db, self.source, store, lines, str(exc))
+        from .audit import review_and_publish
+        result = self.shop(plan, store, lines, read_back=False)
         return review_and_publish(self, store, lines, *result)

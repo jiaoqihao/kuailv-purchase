@@ -126,7 +126,7 @@ def _review_batches(entries):
         yield batch
 
 
-def audit(agent, store, lines, cart, view, differences):
+def audit(agent, store, lines, cart, view, differences, *, independent=True):
     db, source = agent.db, agent.source
     entries, packs = [], []
     total = Decimal()
@@ -151,21 +151,25 @@ def audit(agent, store, lines, cart, view, differences):
             if amount is not None:
                 total += amount
         products=[]
-        for c in cart.all_cards.get(code,{}).values():
-            evidence={k:c.get(k) for k in ("title","candidate_id","photo","package","purchase_label")}
-            if line.get("spec") or line["unit"] == "个":
-                evidence["detail"]=linked_details(agent.trace,code,c)
-            products.append(evidence)
-        entries.append(dict(original=line, selected=choice, card=card, products=products, verified=ok, problem=state.get("message"),
-                            comparison=candidates(db, source, line, memory=agent.memories.get(code, [])),
-                            memory=agent.memories.get(code, [])))
+        entry = dict(original=line, selected=choice, card=card, verified=ok, problem=state.get("message"))
+        if independent:
+            for c in cart.all_cards.get(code, {}).values():
+                evidence = {k: c.get(k) for k in ("title", "candidate_id", "photo", "package", "purchase_label")}
+                if line.get("spec") or line["unit"] == "个":
+                    evidence["detail"] = linked_details(agent.trace, code, c)
+                products.append(evidence)
+            memory = agent.memories.get(code, [])
+            entry.update(products=products, comparison=candidates(db, source, line, memory=memory), memory=memory)
+        entries.append(entry)
     reviews = {}
-    for batch in _review_batches(entries):
-        reviews.update(_review(agent, batch, rows_data(view), differences))
+    if independent:
+        for batch in _review_batches(entries):
+            reviews.update(_review(agent, batch, rows_data(view), differences))
     for entry in entries:
         line, selected, card = entry["original"], entry["selected"], entry["card"]
         code = line["item_code"]
-        review = reviews[code]
+        review = reviews.setdefault(code, dict(code=code, status="完全符合", reason=selected.get("reason", ""),
+                                               evidence="选购阶段记录", advice=""))
         if not entry["verified"]:
             review.update(status="数量或金额冲突" if card else "信息不足",
                           reason=entry["problem"] or "未核实该行全部商品、数量和价格", advice="核对购物车或人工补购")
@@ -183,7 +187,7 @@ def audit(agent, store, lines, cart, view, differences):
     return dict(signature=signature(store, lines), packs=packs,
                 doc=dict(order=lines[0]["order_id"], day=lines[0]["order_date"][:10], paid=False,
                          basis="cart", total=number(total), lines=[]),
-                reviewNote="采购建议仅供付款前核对。原有及额外商品请单独核对。",
+                reviewNote="加购记录供参考，回填以快驴已付款记录为准。",
                 differences=differences, reviews=reviews, original=lines)
 
 
@@ -194,18 +198,6 @@ def estimated_purchase(selected):
 def store_reviews(db, source, data):
     db.executemany("INSERT OR REPLACE INTO agent_reviews VALUES(?,?,?)",
                    [(source, k, encode(v)) for k, v in data["reviews"].items()])
-
-
-def review_phase(data):
-    # 换品建议、接受建议均不能代替人工核车。
-    if data.get("differences", {}).get("cartUnverified") and not all(
-            v["manual"] for v in data["reviews"].values()):
-        return Phase.REVIEW
-    if any(not v["accepted"] and not v["manual"] for v in data.get("reviews", {}).values()):
-        return Phase.REVIEW
-    if not data.get("checkedExtra") and any(data.get("differences", {}).get(k) for k in ("existing", "extras")):
-        return Phase.REVIEW
-    return Phase.PAYMENT
 
 
 def _interrupted_line(cart, line, uncertain, program):
@@ -231,7 +223,7 @@ def _interrupted_line(cart, line, uncertain, program):
 
 
 def publish_cart_review(db, source, store, lines, reason, *, manual=False):
-    """仅从本机记录创建待人工核车清单。保留点击证据，禁止用旧数量或旧价格生成实车快照。"""
+    """从本机记录转入待付款，保留点击证据及当时的选购建议。"""
     cancellation.check()
     reason = str(reason).strip() or "未读到完整购物车"
     with db:
@@ -256,31 +248,30 @@ def publish_cart_review(db, source, store, lines, reason, *, manual=False):
         cart = SimpleNamespace(db=db, source=source, lines={r["item_code"]: r for r in lines})
         reviews = {code: _interrupted_line(cart, line, pending and pending[0] == code, t["engine"] == "program")
                    for code, line in cart.lines.items()}
-        note = (f"购物车未核实。{reason}。下方为历史建议，请在快驴逐项检查商品、数量和额外商品，"
-                "核对后点「人工接管购物车」。已付款请勿重复付款。")
+        note = f"{reason}。下方是选购历史，回填以快驴已付款记录为准。"
         data = dict(signature=t["signature"], original=lines, reviews=reviews, packs=[],
                     doc=dict(order=t["order_id"], day=lines[0]["order_date"][:10], paid=False,
                              basis="cart", total=None, lines=[]),
                     differences=dict(existing=json.loads(saved[0]) if saved else [], cartUnverified=reason),
                     reviewNote=note)
         store_reviews(db, source, data)
-        event(db, source, "购物车转人工复查", dict(reason=reason, manual=manual,
+        event(db, source, "加购记录转待付款", dict(reason=reason, manual=manual,
               pending=pending[0] if pending else None))
-        transition(db, source, Phase.REVIEW, note)
+        transition(db, source, Phase.PAYMENT, note)
         publish(db, source, store, t["order_id"], encode(data))
     return data
 
 
 def review_and_publish(agent, store, lines, cart, view, differences):
-    agent.report(4, "独立复核原单、候选报价、实际加购数量与替代差异")
-    data = audit(agent, store, lines, cart, view, differences)
+    data = audit(agent, store, lines, cart, view, differences, independent=False)
     db, source = agent.db, agent.source
     with db:
+        cancellation.check()
         require(not db.execute("""SELECT 1 FROM agent_writes WHERE source=? AND status IN
                 ('unknown','intent')""", (source,)).fetchone(), "还有加购未核实，请先恢复")
         require(not task(db, source)["takeover"], "本单已由人工接管")
         store_reviews(db, source, data)
-        transition(db, source, review_phase(data))
+        transition(db, source, Phase.PAYMENT, "等待人工付款，回填以快驴已付款记录为准")
         publish(db, source, store, lines[0]["order_id"], encode(data))
     return data
 
@@ -375,5 +366,5 @@ def decide(db, source, ticket, action, code="", candidate_id=None, *, model=None
         elif action == "forget":
             from .memory import forget
             forget(db,t,code)
-        transition(db, source, review_phase(data))
-    return review_phase(data)
+        transition(db, source, Phase.PAYMENT)
+    return Phase.PAYMENT

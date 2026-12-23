@@ -339,8 +339,8 @@ class Home:
                     if not current["today"]:
                         raise ValueError("订单已跨日，请核实原单后转人工复查")
                     return self.scanner.start(expected_auto=True, resume_build=(order, ticket))
-                self.carts.manual_review(order, ticket)
-                note = f"{order} · 已转人工复查，请核对快驴实际购物车，勿重复加购"
+                self.carts.manual_payment(order, ticket)
+                note = f"{order} · 等待人工付款，回填以快驴已付款记录为准"
                 self.history.settle(order, 5, note, "awaiting_confirmation")
                 self.scanner.state.update(result="awaiting_confirmation")
                 self.scanner.report(5, note)

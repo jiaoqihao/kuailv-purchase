@@ -23,14 +23,14 @@ class Budget:
     searches: set = field(default_factory=set)
     failed: set = field(default_factory=set)
 
-    def check(self):
+    def check(self, *, check_stale=True):
         if time.monotonic() - self.start >= self.config.seconds:
             raise BudgetExceeded("达到单品时间预算")
-        if self.stale >= self.config.stagnant:
+        if check_stale and self.stale >= self.config.stagnant:
             raise BudgetExceeded("连续操作没有进展，已挂起本行")
 
-    def next(self):
-        self.check()
+    def next(self, *, check_stale=True):
+        self.check(check_stale=check_stale)
         if self.turns >= self.config.turns:
             raise BudgetExceeded("达到单品决策轮数")
         self.turns += 1

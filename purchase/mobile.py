@@ -25,12 +25,23 @@ def _only(nodes: list[Node], message: str) -> Node:
     return nodes[0]
 
 
+_SEARCH_HINT = "搜索想要的商品"
+
+
+def _home_search_controls(frame: Frame) -> list[Node]:
+    nodes = [n for n in frame.nodes if n.enabled and n.center[1] < .25 * frame.height
+             and n.text in {_SEARCH_HINT, "搜索", "搜索商品", "搜商品"}]
+    # 首页橙色按钮和搜索提示同时存在。提示文字所在输入区域才会打开可输入的搜索页。
+    hints = [n for n in nodes if n.text == _SEARCH_HINT and .20 * frame.width < n.center[0] < .75 * frame.width]
+    return hints or nodes
+
+
 def _is_home(frame: Frame) -> bool:
     return (
         "综合排序" not in frame.page.texts
         and not any(n.kind == "EditText" and n.focused for n in frame.nodes)
         and any(n.text == "首页" and n.center[1] < frame.height * 0.16 for n in frame.nodes)
-        and any(n.text in {"搜索", "搜索商品", "搜商品"} and n.center[1] < frame.height * 0.25 for n in frame.nodes)
+        and bool(_home_search_controls(frame))
     )
 
 
@@ -564,6 +575,10 @@ class MobileShop:
             raise Review("未识别到完整的快驴门店列表，请检查手机")
         return names
 
+    def open_cart(self):
+        """返回快驴购物车页面，供采购员自行结算。"""
+        self._cart_page(self._read())
+
     def cart(self, suppliers=(), *, switch=False) -> CartView:
         """先核对门店，再读取数量。写入后只核对，不能自动切换来掩盖错店。"""
         self._verified = False
@@ -674,7 +689,7 @@ class MobileShop:
                 raise Review("无法定位上一次搜索词")
         if not _search_inputs(frame):
             entrance = _only(
-                [
+                _home_search_controls(frame) if _is_home(frame) else [
                     n
                     for n in frame.nodes
                     if n.text in {"搜索", "搜索商品", "搜商品"} and n.center[1] < 0.25 * frame.height

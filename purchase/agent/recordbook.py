@@ -97,7 +97,7 @@ def declare(db, order, ticket, *, one_click=False):
         at = stamp()
         require(db.execute("""UPDATE agent_tasks SET declared=?,takeover=1 WHERE source=?
                 AND declared IS NULL AND phase=? AND signature=? AND store=?""",
-                (at,source,Phase.PAYMENT,saved["signature"],store)).rowcount == 1, "请先完成复核，禁止重复声明")
+                (at,source,Phase.PAYMENT,saved["signature"],store)).rowcount == 1, "本单尚未进入待付款或已声明付款")
         transition(db,source,Phase.READING, "已收到人工付款声明，准备读取快驴订单详情")
         event(db,source,"人工付款声明",dict(at=at,signature=saved["signature"],
               original=fingerprint(task(db,source)["original"]), preview=fingerprint(saved)))

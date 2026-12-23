@@ -61,6 +61,17 @@ class WorkbenchBackfillTests(TestCase):
         self.assertEqual(cart["phase"], Phase.PAYMENT)
         self.queue.assert_not_called()
 
+    def test_startup_advances_old_unreviewed_cart_without_declaring_payment(self):
+        before = self.pending()
+        carts = snapshots.ManualCarts(self.home.carts.path.parent)
+        current, = carts.pending()
+        self.assertEqual(current["phase"], Phase.PAYMENT)
+        self.assertFalse(current["reviews"][0]["accepted"])
+        self.assertFalse(current["takeover"])
+        self.assertNotEqual(current["ticket"], before["ticket"])
+        self.assertFalse(self.payment_events())
+        self.queue.assert_not_called()
+
     def payment_events(self):
         return [row[0] for row in self.db.execute(
             """SELECT event FROM agent_events WHERE source=?

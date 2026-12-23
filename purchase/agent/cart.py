@@ -8,7 +8,7 @@ from fractions import Fraction
 import json
 import re
 
-from ..cart_screen import (CartRow, CartView, _body, _END, _EMPTY, _quantity,
+from ..cart_screen import (CartRow, CartView, _body, _END, _EMPTY, _TOTAL, _quantity,
                            _join_pages, _pack_price, _without_cart_gifts, is_cart)
 from ..checkout import require
 from ..device import Review
@@ -19,7 +19,7 @@ from ..mobile import _row_quantity, active_layer
 from ..packing import Bundle, Pack, Product, clean
 from ..snapshots import claim_build
 from .checkpoint import event, item_state, save_item, task
-from .identity import MEASURE, matches_row, same_product, sku, substantiate
+from .identity import MEASURE, matches_row, norm, same_product, sku, substantiate
 from .observation import Observation, capture
 from .recovery import WriteUncertain
 from .schemas import Phase, encode
@@ -140,10 +140,15 @@ def _read_cart(shop, *, switch=False):
     nodes = _body(first)
     page = first
     turns = 0
+    total = {int(match[1]) for node in first.nodes if (match := _TOTAL.fullmatch(clean(node.text)))}
     while not any(n.text in _END | _EMPTY for n in page.nodes):
         require(turns < 50, "购物车末尾未确认")
         updated = move(True)
-        require(_body(page) != _body(updated), "购物车底部缺少结束标记，请展开核对")
+        if _body(page) == _body(updated):
+            # 有些版本只列购物车总件数。已读商品须与独立总数一致，静止本身不能作结束证据。
+            rows = cart_rows(nodes) if len(total) == 1 else []
+            require(rows and total == {sum(row.count for row in rows)}, "购物车底部缺少结束标记，请展开核对")
+            break
         # 部分 Android 帧会泄漏视口外商品的残缺单价及份数。仅裁切被遮挡的尾端，
         # 下一屏仍须通过原来的唯一完整商品重叠校验。
         body = _body(page)
@@ -164,6 +169,7 @@ def _read_cart(shop, *, switch=False):
             raise Review("恢复购物车顶部后商品已变化")
     rows = cart_rows(nodes)
     require(len({r.sku for r in rows}) == len(rows), "购物车商品重名，请核实商户")
+    require(not total or total == {sum(row.count for row in rows)}, "购物车件数合计不一致")
     return CartView(shop.store, tuple(rows))
 
 
@@ -204,7 +210,8 @@ class OrderCart:
         require(not self.db.execute("SELECT 1 FROM purchase_runs WHERE source=?", (self.source,)).fetchone(),
                 "本单已提交复查或付款，禁止重新加购")
         saved = self.db.execute("SELECT 1 FROM agent_carts WHERE source=?", (self.source,)).fetchone()
-        view = read_cart(self.shop, switch=not saved)
+        # 一轮可能依次恢复多个门店。新订单会话先定位目标店，再与该门店自己的账本核对。
+        view = read_cart(self.shop, switch=True)
         if not saved:
             require(not any(self.ledger.get(key) for key in self.keys.values()), "已有其他任务的加购账本，请先核实")
             self.baseline = list(view.rows)
@@ -277,6 +284,8 @@ class OrderCart:
                 raise WriteUncertain(f"加购前 {before} 份，预期 {after} 份，购物车回读 "
                                      f"{actual.quantities.get(target, 0)} 份，禁止重复点击")
         if actual.quantities != self.current.quantities:
+            with self.db:
+                event(self.db, self.source, "购物车回读差异", self.differences(actual))
             raise WriteUncertain("购物车与已核实的进度冲突，暂停写操作")
         for code, key in self.keys.items():
             self.ledger.verify(key, request_hash(self.store, self.lines[code]), actual.quantities)
@@ -302,13 +311,32 @@ class _Frozen:
         return self._image
 
 
+def current_offer(seen, card, *, after_click=False):
+    try:
+        return substantiate(seen, card)
+    except Review as exc:
+        if not after_click or str(exc) != "商户没有观察证据" or not card.get("product_image"):
+            raise
+    # 步进器出现后商户栏可能折叠。仅在标题唯一、原图、规格、销量和包价一致时沿用刚核实的商户。
+    require(sum(norm(n.text) == norm(card["title"]) for n in seen.frame.nodes) == 1,
+            "点击后同名商品无法唯一定位")
+    refreshed = substantiate(seen, dict(card, supplier=""))
+    require(refreshed["product_image"] == card["product_image"], "点击后商品图发生变化")
+    title = seen.frame.nodes[refreshed["title_index"]]
+    spec = seen.frame.nodes[refreshed["spec_index"]]
+    vendors = [re.fullmatch(r"(?:供应商|商家|店铺):(.+)", norm(n.text))
+               for n in seen.frame.nodes if title.center[1] <= n.center[1] <= spec.center[1]]
+    require(all(v[1] == norm(card["supplier"]) for v in vendors if v), "点击后商品商户发生变化")
+    return dict(refreshed, supplier=card["supplier"])
+
+
 def locate_current(nav, seen, card, *, strict):
     raw, image = capture(nav.device)
     frame = nav.guard(active_layer(raw))
     if strict:
         require(frame.nodes == seen.frame.nodes, "加购前页面已刷新，请重新定位")
     current = Observation(seen.id, seen.digest, frame, image, seen.view)
-    verified = substantiate(current, card)
+    verified = current_offer(current, card, after_click=not strict)
     require(same_product(card, verified) and verified["sale_price"] == card["sale_price"], "商品或整包价已变化")
     point = tuple(verified["plus"])
     require(not any(n.text in {"去结算", "确认送达", "确认", "关闭", "去购买"} and
@@ -381,7 +409,9 @@ class ItemCart:
         return Observation(seen.id,seen.digest,frame,image,seen.view),point,count
 
     def _reserve(self, card, choice, op, count, *, batch_count=1):
-        from ..piece_counts import check_pieces
+        from ..piece_counts import check_pieces, piece_weight_issue
+        issue = piece_weight_issue(self.line, card["title"], card["package"], card.get("piece_labels") or ())
+        require(not issue, issue)
         pieces=check_pieces(self.line,card["title"],card["package"],card.get("piece_labels") or ())
         require(not pieces.conflict,pieces.conflict)
         product = Product(card["title"], card["supplier"], card["package"], Fraction(choice["size"]),
@@ -450,7 +480,7 @@ class ItemCart:
                     raw, image = capture(h.nav.device)
                     frame = h.nav.guard(active_layer(raw))
                     current_screen = Observation(current.id, current.digest, frame, image, current.view)
-                    verified = substantiate(current_screen, card)
+                    verified = current_offer(current_screen, card, after_click=True)
                     require(same_product(card, verified) and verified["sale_price"] == card["sale_price"]
                             and tuple(verified["plus"]) == point, "批量加购时页面或商品发生变化")
                     fresh_limit = (verified.get("stock_evidence") or {}).get("limit")

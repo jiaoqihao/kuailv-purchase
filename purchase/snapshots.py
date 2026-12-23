@@ -83,7 +83,7 @@ def capture(store, lines, items, cart, doc, *, review_note=""):
 
 
 def publish(db, source, store, order, payload):
-    # 复核通过后一次提交，网页只有在快照和防重记录均持久化后才提示付款。
+    # 付款提示与同店防重记录一起持久化，随后只用已付款凭据对账。
     with db:
         added = db.execute(
             "INSERT OR IGNORE INTO purchase_runs(source,stage) VALUES(?,'cart_ready')", (source,)
@@ -112,6 +112,28 @@ def publish_demand(db, source, store, order, lines):
         db.execute("UPDATE agent_items SET phase=?,updated=? WHERE source=?", (Phase.PAYMENT,stamp(),source))
         checkpoint.event(db,source,"读取采购需求",dict(count=len(lines),auto_purchase=False))
         publish(db,source,store,order,payload)
+
+
+def publish_program_selection(db, source, store, order, lines, supplied, items, problems):
+    """把已选方案作为付款前参考，实购份数和金额由付款凭据提供。"""
+    from .agent.schemas import Phase, encode
+    by_code = {line["item_code"]: line for line in supplied}
+    packs = []
+    for item in items:
+        line = by_code[item.code]
+        packs.append(dict(code=item.code, name=item.name, supplier=item.supplier, spec=item.spec,
+                          count=item.count, quality=item.quality, requested=line["name"],
+                          requestedQty=line["qty"] + line["unit"], suppliedQty=line["supplied"] + line["unit"],
+                          price=number(item.price), amount=number(item.price * item.count)))
+    note = "加购记录供参考，回填以快驴已付款记录为准。"
+    if problems:
+        note = f"{len(problems)} 项未完成程序选购。{problems[0]}。{note}"
+    payload = encode(dict(signature=signature(store, lines), original=lines, packs=packs, reviewNote=note,
+                          doc=dict(order=order, day=lines[0]["order_date"][:10], paid=False, basis="cart",
+                                   total=number(sum(item.price * item.count for item in items)) if items else None)))
+    with db:
+        checkpoint.transition(db, source, Phase.PAYMENT, "等待人工付款，回填以快驴已付款记录为准")
+        publish(db, source, store, order, payload)
 
 
 def load_document(db, source, store, order, day, lines):
@@ -169,6 +191,7 @@ class ManualCarts:
             initialize(db)
             checkpoint.initialize(db)
             self._recover_legacy(db)
+            self._advance_reviewed_carts(db)
             from .agent.trace import Trace
             Trace(root,db,"").prune()
 
@@ -192,11 +215,37 @@ class ManualCarts:
                     WHERE source=? AND event='人工付款声明'""",(declared,source))
                 checkpoint.transition(db,source,Phase.PAUSE,"已保留旧版付款声明，请重新读取实际购买记录")
 
+    @staticmethod
+    def _advance_reviewed_carts(db):
+        """旧版仍在付款前复查的清单直接进入待付款，保留原单和报告。"""
+        from .agent.schemas import Phase
+        with db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("""SELECT m.source,m.order_id,m.payload,t.signature
+                FROM manual_carts m JOIN purchase_runs p ON p.source=m.source
+                JOIN agent_tasks t ON t.source=m.source AND t.order_id=m.order_id AND t.store=m.store
+                WHERE p.stage='cart_ready' AND p.receipt IS NULL AND m.confirmed IS NULL
+                AND t.declared IS NULL AND t.phase=?""",
+                (Phase.REVIEW,)).fetchall()
+            for source, order, raw, sig in rows:
+                try:
+                    saved = json.loads(raw)
+                    doc = saved["doc"]
+                    valid = (source == checkpoint.order_source(order) and saved["signature"] == sig
+                             and doc["order"] == order and doc["paid"] is False and doc["basis"] == "cart"
+                             and isinstance(saved["packs"], list) and isinstance(saved.get("reviews", {}), dict))
+                except (ValueError, KeyError, TypeError, RuntimeError):
+                    continue
+                if valid:
+                    db.execute("UPDATE manual_carts SET ticket=? WHERE source=?", (secrets.token_urlsafe(24), source))
+                    checkpoint.transition(db, source, Phase.PAYMENT, "等待人工付款，回填以快驴已付款记录为准")
+
     def interrupted(self):
         with closing(sqlite3.connect(self.path)) as db:
             return list(interrupted_builds(db))
 
-    def manual_review(self, order, ticket):
+    def manual_payment(self, order, ticket):
         from .agent.audit import publish_cart_review
         from .autocart import device_lock
         with device_lock(self.path.parent / "scan-lock.sqlite3"), closing(sqlite3.connect(self.path)) as db, db:
@@ -205,7 +254,7 @@ class ManualCarts:
             source = checkpoint.order_source(order)
             original = checkpoint.task(db, source)["original"]
             publish_cart_review(db, source, original["store"], original["lines"],
-                                "加购中断，已按要求停止本单自动加购", manual=True)
+                                "已停止本单自动加购，等待人工付款", manual=True)
 
     def pending(self):
         from .agent.settlement import panel

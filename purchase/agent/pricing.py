@@ -1,45 +1,24 @@
 """只计算可核对的方案及差异。选择哪款商品由模型或用户决定。"""
 
 from decimal import Decimal, ROUND_HALF_UP
-from dataclasses import replace
 from fractions import Fraction
 import re
 
 from ..checkout import require
+from ..cards import purchase_label
 from ..device import Review
 from ..history import stamp
-from ..plan import number
-from ..piece_counts import check_pieces
+from ..plan import CATEGORIES, number
+from ..piece_counts import check_pieces, piece_weight_issue
 from ..product_rules import RICE, fixed_rice, rice_name, title_issue
 from .checkpoint import event
-from .memory import repeat_match
-from .packaging import CONTAINERS, MEASURE, WEIGHTS, decimal, nstr, parse_package, supplied
+from .identity import norm, same_title
+from .memory import _same_package, preferred_product, repeat_match
+from .packaging import CONTAINERS, MEASURE, WEIGHTS, decimal, nstr, parse_package, supplied, title_unit_weight
 from .schemas import encode
 from .unit_bridge import carton_size, piece_count, single_bag, single_weight, size_text
 
 DIFFERENCES = {"完全符合", "同品异名", "数量偏差", "品牌替代", "品种替代", "等级变化", "包装替代", "信息不足"}
-
-
-def title_unit_weight(pack, title):
-    """仅使用标题明确标注的单袋等净重，乘以销售规格中的袋数。"""
-    text = str(title or "").lower().replace(" ", "")
-    if WEIGHTS.keys() & pack.amounts.keys() or len(pack.amounts) != 1:
-        return pack, ""
-    unit, count = next(iter(pack.amounts.items()))
-    if unit not in CONTAINERS or count.denominator != 1:
-        return pack, ""
-    weights = [(Fraction(n), u) for n, u in MEASURE.findall(text) if u in WEIGHTS]
-    matches = list(re.finditer(r"(\d+(?:\.\d+)?)(kg|千克|公斤|市斤|斤|公克|克|g)/(" +
-                               re.escape(unit) + r")", text))
-    if len(weights) != 1 or len(matches) != 1:
-        return pack, ""
-    m = matches[0]
-    if m.start() and text[m.start()-1] in "约近~～-至":
-        return pack, ""
-    amount = Fraction(m[1])
-    if amount <= 0 or amount != weights[0][0] or m[2] != weights[0][1]:
-        return pack, ""
-    return replace(pack, amounts={**pack.amounts, m[2]: amount * count}), "按商品标题明确的每袋净重和销售包装份数换算"
 
 
 def nearest(demand, size):
@@ -78,7 +57,8 @@ def _planned_size(line, card, pack, store, previous, estimate):
 def quote(line, card, *, store=None, memory=(), estimate=None):
     require(card.get("stock") == "available", "商品未在售")
     store = store or {}
-    issue = title_issue(line, card["title"], store)
+    issue = title_issue(line, card["title"], store) or piece_weight_issue(
+        line, card["title"], card["package"], card.get("piece_labels") or ())
     require(not issue, issue)
     pack = parse_package(card["package"])
     pack, title_warning = title_unit_weight(pack, card.get("title"))
@@ -129,15 +109,20 @@ def quote(line, card, *, store=None, memory=(), estimate=None):
                                      rounding=ROUND_HALF_UP)), within=abs(deviation)*5 <= demand,
                 total=number(total), unit_price=number(rate.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)),
                 promotion=promotion, warning=warning, package_info=pack.info(count),piece_evidence=pieces.detail,
+                quality=card.get("quality", ""), monthly_sales=card.get("monthly_sales", ""),
                 detail_screen=(card.get("detail") or {}).get("screen",""),
                 purchase_label=card.get("purchase_label",""), appearance=card.get("appearance",""),
                 target_count=target_count, stock_limit=limit, shortage=count<target_count)
     if estimated:
         result["estimated"] = True
+    preferred = preferred_product(memory)
+    if (preferred and not estimated and same_title(preferred["product"], card["title"])
+            and _same_package(preferred["spec"], card["package"])):
+        result["manual_preferred"] = True
     if previous:
         result["repeat_source"] = "同店人工换购" if previous["corrected"] else "同店已成交"
-    elif result["purchase_label"] == "最近买过":
-        result["repeat_source"] = "快驴最近买过"
+    elif purchase_label([result["purchase_label"]]):
+        result["repeat_source"] = "快驴最近买过" if result["purchase_label"] == "最近买过" else "快驴买过"
     return result
 
 
@@ -179,22 +164,67 @@ def calculate(line, cards, *, store=None, memory=(), estimates=None):
         for q in quotes:
             if q["delta"] != "0" and (q["title"],q["supplier"]) in exact and not q["shortage"]:
                 q["quantity_preferred"] = False
-        ranks = {"同店人工换购":1, "同店已成交":2, "快驴最近买过":3}
-        quotes.sort(key=lambda q: (bool(q["blocked"]), not q["quantity_preferred"], q["shortage"],
-                                   ranks.get(q.get("repeat_source"), 4), q["delta"] != "0"))
+        # 同款同商家用实际用量与总价比规格。临近断货或估算包装不作为淘汰其他报价的依据。
+        cheapest_by_amount = {}
+        for q in quotes:
+            if q["blocked"] or q["shortage"] or q.get("estimated") or not q["supplier"]:
+                continue
+            key = (norm(q["title"]), norm(q["supplier"]), q["quality"], q["actual"])
+            offer = (Decimal(q["total"]), q["package"])
+            cheapest_by_amount[key] = min(offer, cheapest_by_amount.get(key, offer))
+        for q in quotes:
+            key = (norm(q["title"]), norm(q["supplier"]), q["quality"], q["actual"])
+            cheaper = cheapest_by_amount.get(key)
+            if (not q["blocked"] and not q["shortage"] and not q.get("estimated") and cheaper
+                    and Decimal(q["total"]) > cheaper[0] and q["package"] != cheaper[1]):
+                q["blocked"] = f"同款同量已有更低总价 ¥{cheaper[0]}"
+        banana = "香蕉" in line.get("name", "")
+        exact_banana = banana and any(q["delta"] == "0" and "香蕉" in q["title"]
+                                     and not q["blocked"] and not q["shortage"] for q in quotes)
+        if exact_banana:
+            for q in quotes:
+                if not q["blocked"] and not q["within"] and not q["shortage"] and "香蕉" in q["title"]:
+                    q["blocked"] = "已有准确数量的香蕉报价，请优先选合适包装"
+        grade = CATEGORIES.get(line.get("category"))
+        ranks = {"同店人工换购": 0, "同店已成交": 1, "快驴最近买过": 2, "快驴买过": 2}
+        # 在等级、采购量相近的报价里比较单位价。缺货、明显超量不拉低基准。
+        lowest = {}
+        for q in quotes:
+            if q["quantity_preferred"] and not q["shortage"] and not q["blocked"]:
+                group = (q["quality"], Decimal(q["delta"]) < 0)
+                rate = Decimal(q["unit_price"])
+                lowest[group] = min(rate, lowest.get(group, rate))
+        for q in quotes:
+            reference = lowest.get((q["quality"], Decimal(q["delta"]) < 0))
+            q["repeat_preferred"] = bool(q.get("repeat_source") and reference is not None
+                                         and Decimal(q["unit_price"]) <= reference * Decimal("1.05"))
+        def sales(q):
+            m = re.search(r"(\d+(?:\.\d+)?)(万)?", q["monthly_sales"]) if banana else None
+            return Decimal(m[1]) * (10000 if m[2] else 1) if m else 0
+
+        quotes.sort(key=lambda q: (bool(q["blocked"]), q["shortage"], not q["quantity_preferred"],
+                                   not q.get("manual_preferred"),
+                                   Decimal(q["delta"]) < 0,
+                                   bool(grade and q["quality"] != grade),
+                                   ranks.get(q.get("repeat_source"), 3) if q["repeat_preferred"] else 3,
+                                   Decimal(q["unit_price"]), Decimal(q["total"]), -sales(q), abs(Decimal(q["delta"]))))
     return quotes, failures
 
 
 def compare(catalog):
     estimates = []
+    current = getattr(catalog, "current_prices", None)
     catalog.quotes, failures = calculate(catalog.line, [
-        c for k, c in catalog.cards.items() if k not in catalog.blocked],
+        c for k, c in catalog.cards.items() if k not in catalog.blocked and (current is None or k in current)],
         store=getattr(catalog, "store", None), memory=getattr(catalog, "memory", ()), estimates=estimates)
     catalog.estimate_options = [q for q in estimates if q["candidate_id"] in catalog.visible
                                 and not catalog.locked_id and not catalog.filled]
     # 已加购的估算商品若重新报价，需保持原计划的包装、数量和包价。
     selected = catalog.selected or {}
     key = catalog.locked_id
+    for q in catalog.quotes:
+        if key == q["candidate_id"] and q.get("blocked", "").startswith(("同款同量", "已有准确数量的香蕉")):
+            q["blocked"] = ""
     if key and key == selected.get("candidate_id") and (selected.get("estimated") or
                                                        catalog.line.get("unit") == "个"):
         for q in catalog.quotes:

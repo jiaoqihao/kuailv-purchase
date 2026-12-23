@@ -304,17 +304,19 @@ class DirectTests(unittest.TestCase):
         self.phone.state = "home"
         self.store["lines"].append(dict(self.line, name="紫甘蓝", query="紫甘蓝", item_code="02", row=3))
         status = self.pipe.process(self.plan, lambda *_: None)
-        self.assertIn("紫甘蓝", status[1])
+        self.assertEqual(status[0], "awaiting_confirmation")
         self.assertEqual(self.phone.counts, {self.winner.sku: 1})
-        self.assertEqual(self.phone.trace.count(("cart",)), 1)
+        self.assertEqual(self.phone.trace.count(("cart",)), 2)
         self.pipe.session.ship.assert_not_called()
-        self.assertEqual(ManualCarts(self.pipe.root).pending(), [])
+        pending, = ManualCarts(self.pipe.root).pending()
+        self.assertIn("紫甘蓝", pending["reviewNote"])
+        self.assertEqual(pending["phase"], "等待人工付款")
         later = dict(self.line, order_id="LATER")
         plan = dict(self.plan, stores=[dict(self.store, lines=[later])])
         status = self.pipe.process(plan, lambda *_: None)
-        self.assertIn("部分加购的订单 EXAMPLE", status[1])
+        self.assertIn("等待 EXAMPLE", status[1])
         self.assertEqual(self.phone.counts, {self.winner.sku: 1})
-        self.assertEqual(self.phone.trace.count(("cart",)), 1)
+        self.assertEqual(self.phone.trace.count(("cart",)), 2)
 
     def test_nearest_outside_window_and_roundtrip(self):
         self.line["qty"] = "3"
@@ -323,8 +325,7 @@ class DirectTests(unittest.TestCase):
         with patch("purchase.advisor.ask", side_effect=[{"query":"大土豆"}, {"ok": True}]) as ask:
             status = self.process_and_confirm()
         self.assertEqual(status[0], "done", status)
-        data = ask.call_args.args[2]
-        self.assertEqual((data["nearest"], data["demand"], data["supplied"]), (True, "3", "5"))
+        self.assertEqual(ask.call_count, 1)
         doc = self.pipe.session.ship.call_args.args[0]
         row = doc["lines"][0]
         self.assertEqual((row["ordered"], row["qty"], row["price"]), ("3","5","1.046"))
@@ -413,15 +414,9 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.pipe.process(self.plan, lambda *_: None, confirmed_order="EXAMPLE2")[0], "done")
         self.assertEqual(self.pipe.session.ship.call_count, 2)
 
-    def test_payment_clears_phone_during_audit_and_writeback_uses_real_order(self):
+    def test_payment_after_selection_uses_actual_receipt_and_skips_cart_audit(self):
         carts = ManualCarts(self.pipe.root)
         self.pipe.advisor_key = "fixture"
-
-        def audit(key, lines, items, snapshot):
-            self.assertFalse(carts.pending())
-            self.assertEqual(snapshot.rows[0].price, D("5.23"))
-            self.phone.counts.clear()
-            self.phone.capture = Mock(side_effect=AssertionError("付款后禁止读取购物车"))
 
         def report(stage, message):
             if "可以人工付款" in message:
@@ -430,10 +425,12 @@ class DirectTests(unittest.TestCase):
                 self.assertEqual(saved["total"], "5.23")
                 self.assertEqual(saved["packs"][0]["amount"], "5.23")
                 self.assertEqual(saved["packs"][0]["spec"], "5斤")
+                self.phone.counts.clear()
+                self.phone.capture = Mock(side_effect=AssertionError("付款后禁止读取购物车"))
                 carts.confirm(saved["order"], saved["ticket"])
 
         with patch("purchase.advisor.suggest", return_value="大土豆"), patch(
-            "purchase.advisor.audit", side_effect=audit
+            "purchase.advisor.audit", side_effect=AssertionError("付款前无需独立复核")
         ):
             result = self.pipe.process(self.plan, report)
         self.assertEqual(result[0], "awaiting_confirmation", result)
@@ -583,14 +580,15 @@ class DirectTests(unittest.TestCase):
         card = Product.from_card(locate_cards(labels)[0])
         self.assertEqual((card.quality, card.sales, card.price), ("普通", 17000, D("5.23")))
 
-    def test_advisor_review_is_visible_and_shipment_still_waits_for_confirmation(self):
+    def test_program_shipment_still_waits_for_paid_receipt_without_advisor_review(self):
         self.pipe.advisor_key = "fixture"
-        with patch("purchase.advisor.ask", side_effect=[{"query": "大土豆"}, {"ok": False}]):
+        with patch("purchase.advisor.ask", return_value={"query": "大土豆"}) as ask:
             status = self.pipe.process(self.plan, lambda *_: None)
+        ask.assert_called_once()
         self.assertEqual(status[0], "awaiting_confirmation")
         carts = ManualCarts(self.pipe.root)
         pending, = carts.pending()
-        self.assertIn("DeepSeek", pending["reviewNote"])
+        self.assertIn("快驴已付款记录", pending["reviewNote"])
         self.pipe.session.ship.assert_not_called()
         prepare_deal(self.pipe,pending["order"])
         status = self.pipe.process(self.plan, lambda *_: None, confirmed_order=pending["order"])

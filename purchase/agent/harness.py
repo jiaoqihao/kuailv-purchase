@@ -92,6 +92,7 @@ class Harness:
         if self.catalog is not None:
             self.catalog.trace = self.trace
             self.catalog.memory = self.memory
+            self.catalog.current_prices = set()
             self.catalog.store = dict(app=requirement.get("store"), org=requirement.get("organization"),
                                       warehouse=requirement.get("warehouse"))
         self.complete = self.search_verified = False
@@ -138,7 +139,8 @@ class Harness:
 
     def observe(self):
         seen = self.observer.read(self.code, previous=self.previous, goal=self.requirement,
-                                  known=self.catalog.short() if self.catalog else ())
+                                  known=self.catalog.short() if self.catalog else (),
+                                  local_navigation=bool(self.cart and self._free_browsing()))
         self.nav.guard(seen.frame)
         self.search_verified = self._verify_results(seen)
         if self.catalog:

@@ -31,6 +31,16 @@ def carton_size(pack, line, store, title=""):
                                               for k in ("org", "app", "warehouse"))]
         require(len(matches) == 1, "无法按门店唯一确定原单包装，请核实地区")
         region, spec = matches[0].groups()
+    counted = re.fullmatch(rf"([1-9]\d{{0,5}})([袋盒包瓶罐])/{unit}", spec)
+    if counted:
+        number, inner = counted.groups()
+        pieces = pack.amounts.get(inner)
+        require(pieces and not pack.single,
+                f"销售包装未明示{inner}数，无法按原单每{unit}{number}{inner}换算")
+        size = pieces / int(number)
+        if pack.amounts.get(unit) == size:
+            return size, ""
+        return size, f"销售包装每份{pieces}{inner}，按原单每{unit}{number}{inner}折算"
     # 800g/袋，一箱6袋 或 0.5kg/盒10盒/件。
     head = r"([0-9]+(?:\.[0-9]+)?(?:kg|g|克|千克|公斤|斤))/([袋盒包])"
     match = (re.fullmatch(head + rf",一{unit}([1-9][0-9]{{0,5}})\2", spec) or
@@ -41,7 +51,7 @@ def carton_size(pack, line, store, title=""):
     expected = parse_package(f"{weight}×{n}{inner}/{unit}")
     note = f"按{region}原单每{unit}{n}{inner}、每{inner}{weight}换算"
     # 列表可只写重量，标题必须指明同样的内包装。不能把不同规格的箱当成散盒。
-    if pack.outer in {"", inner} and not pack.single:
+    if pack.outer in {"", inner, "组"} and not pack.single:
         units = pack.amounts.get(inner)
         if not units and set(pack.amounts) <= WEIGHTS.keys():
             label = re.findall(r"(?<![约近~至\d.])(\d+(?:\.\d+)?(?:kg|g|克|千克|公斤|斤))/"+inner,

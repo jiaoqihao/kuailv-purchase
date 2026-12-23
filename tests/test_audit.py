@@ -57,22 +57,24 @@ class AuditTests(TestCase):
         p = self.p
         return decide(p.db, p.source, self.carts.pending()[0]["ticket"], action, "01", **kw)
 
-    def test_auto_approval_does_not_silently_ignore_existing(self):
+    def test_existing_goods_are_displayed_without_blocking_manual_payment(self):
         data = self.publish()
         self.assertTrue(data["reviews"]["01"]["accepted"])
         self.assertEqual(data["doc"]["total"], "6.5")
-        self.assertEqual(self.carts.pending()[0]["phase"], Phase.REVIEW)
+        self.assertEqual(self.carts.pending()[0]["phase"], Phase.PAYMENT)
+        self.model.ask.assert_not_called()
         self.assertEqual(self.command("extra"), Phase.PAYMENT)
         self.assertEqual(self.p.phone.counts[self.p.extra.sku], 1)
         self.assertEqual(self.p.db.execute("SELECT stage FROM purchase_runs").fetchone(), ("cart_ready",))
 
-    def test_estimated_quantity_needs_individual_review(self):
+    def test_estimated_quantity_is_advisory_before_payment(self):
         from purchase.agent.checkpoint import item_state, save_item
         selected = item_state(self.p.db, self.p.source, "01")["selected"]
         selected.update(estimated=True,warning="按包装估算，需核实")
         save_item(self.p.db,self.p.source,"01",Phase.ADD,selected=selected)
         data = self.publish()
         self.assertFalse(data["reviews"]["01"]["accepted"])
+        self.assertEqual(self.carts.pending()[0]["phase"], Phase.PAYMENT)
         with self.assertRaisesRegex(Review, "估算"):
             self.command("accept-all")
         self.command("extra")
@@ -109,7 +111,7 @@ class AuditTests(TestCase):
         row, = self.carts.pending()[0]["reviews"]
         self.assertEqual(row["replacement"]["candidate_id"], "other")
         self.assertEqual(row["selected"]["candidate_id"], p.key)
-        self.assertEqual(self.command("designate", candidate_id=p.key), Phase.REVIEW)
+        self.assertEqual(self.command("designate", candidate_id=p.key), Phase.PAYMENT)
         with self.assertRaises(Review):
             self.command("designate", candidate_id="made-up")
         self.assertEqual(p.phone.counts, current)
@@ -124,8 +126,8 @@ class AuditTests(TestCase):
         data = audit(self.agent,p.store,[p.row],p.order,self.view,p.order.differences(self.view))
         self.assertEqual(data["reviews"]["01"]["status"], "信息不足")
         self.publish()
-        with self.assertRaises(Review):
-            self.command("accept-all")
+        self.assertEqual(self.carts.pending()[0]["phase"], Phase.PAYMENT)
+        self.model.ask.assert_called_once()
         self.assertEqual(self.command("takeover"), Phase.PAYMENT)
         self.assertTrue(item_state(p.db,p.source,"01")["done"])
         self.assertFalse(json.loads(p.db.execute("SELECT payload FROM manual_carts").fetchone()[0])["doc"]["paid"])

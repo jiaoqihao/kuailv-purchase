@@ -317,7 +317,7 @@ class Pipeline:
                     if doc["basis"] == "demand":
                         msg = f"已读取 {len(lines)} 项采购需求 · {note}，按成交订单对账"
                     elif doc["total"] is None:
-                        msg = f"{order} · 购物车未核实，请在清单中人工复查"
+                        msg = f"{order} · 等待人工付款，回填以快驴已付款记录为准"
                     else:
                         msg = f"采购建议合计 {doc['total']} 元 · {note}，按成交订单对账"
                     update(order, 5, msg, "awaiting_confirmation")
@@ -350,10 +350,6 @@ class Pipeline:
             return "review", f"已处理 {completed} 单，需核对 {len(issues)} 单。{issues[0]}"
         if self.mode == "direct":
             if awaiting:
-                unverified = [order for order, source in awaiting.items()
-                              if (checkpoint.task(self.db, source) or {}).get("phase") == Phase.REVIEW]
-                if unverified:
-                    return "awaiting_confirmation", f"{'、'.join(unverified)} 等待人工复查，请先核对快驴购物车"
                 return "awaiting_confirmation", f"已发货 {completed} 单，{len(awaiting)} 单等待确认付款，跳过 {skipped} 单"
             return "done", f"已按成交订单回填并核实发货 {completed} 单，跳过 {skipped} 单"
         if self.mode == "cart":
@@ -370,7 +366,7 @@ class Pipeline:
             self.workflow.invalidate()
             if cancellation.current().preserve:
                 if snapshots.building_order(self.db, store["app"]) == order:
-                    note = "已暂停，保留加购进度。请先核对快驴，可恢复本单或转人工核车"
+                    note = "已暂停，保留加购进度。可恢复本单加购或转待付款"
                 elif snapshots.pending_order(self.db, store["app"]) == order:
                     note = "已保留本单清单，请先核对快驴和付款状态"
                 else:
@@ -471,6 +467,20 @@ class Pipeline:
 
     def purchase(self, plan, store, order, source, lines, report):
         drafts, items, supplied, problems = self.program_order(plan,store,order,source,lines,report)
+        if self.mode == "direct":
+            require(all(row["order_date"][:10] == today() for row in lines), "已跨日，请核对原单")
+            if self.workflow.order_cart is None:
+                raise Review("本单有未核实的加购结果，可恢复或转待付款")
+            with device_lock(self.root / "device-lock.sqlite3"):
+                try:
+                    self.workflow.order_shop.open_cart()
+                except Review as exc:
+                    report(4, f"未能返回快驴购物车 · {exc}")
+            cancellation.check()
+            snapshots.publish_program_selection(self.db, source, store, order, lines, supplied, items, problems)
+            ready = "选购已结束，等待人工付款" if problems else "加购完成，可以人工付款"
+            report(5, f"{order} · {ready}")
+            return
         if problems:
             raise Review(f"已核对 {len(supplied)} 个品项，{len(problems)} 个品项需核对。{problems[0]}")
         require(len({i.sku for i in items}) == len(items), "多个品项指向同一商品，请核实")
@@ -481,31 +491,11 @@ class Pipeline:
         day = today()
         require(all(row["order_date"][:10] == day for row in lines), "已跨日，请核对购物车")
 
-        review_note = ""
-        if self.advisor_key or self.mode == "direct":
-            if self.mode == "direct":
-                doc = cart_shipment(order, day, supplied, items, cart)
-                report(4, "已读取购物车快照，正在核对，请暂勿操作手机")
-            if self.advisor_key and not self.temp:
-                report(4, "DeepSeek 正在独立复核购物车品种、等级与数量")
-                try:
-                    with advisor.monitor(self.db,source,"@review"):
-                        advisor.audit(self.advisor_key, supplied, items, cart)
-                except Review as exc:
-                    if self.mode != "direct":
-                        raise
-                    review_note = f"{exc}。请采购员对照实际加购明细后决定是否付款。"
-                    report(4, review_note)
-                else:
-                    report(4, "DeepSeek 购物车复核通过")
-        if self.mode == "direct":
-            require(today() == day, "已跨日，不能自动回填")
-            payload = snapshots.capture(store, lines, items, cart, doc, review_note=review_note)
-            snapshots.publish(self.db, source, store, order, payload)
-            with self.db:
-                checkpoint.transition(self.db, source, Phase.PAYMENT)
-            report(5, f"{order} · 加购完成，可以人工付款")
-            return
+        if self.advisor_key and not self.temp:
+            report(4, "DeepSeek 正在独立复核购物车品种、等级与数量")
+            with advisor.monitor(self.db, source, "@review"):
+                advisor.audit(self.advisor_key, supplied, items, cart)
+            report(4, "DeepSeek 购物车复核通过")
 
         def reserve():
             require(today() == day, "已跨日，未提交订单")

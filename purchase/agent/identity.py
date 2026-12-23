@@ -49,6 +49,13 @@ def same_product(a, b):
     return evidence_key(a) == evidence_key(b)
 
 
+def _cart_display_name(list_title, cart_title):
+    # 快驴列表的颗型说明可能在购物车被替换成“原包”。保留核心品名及等级。
+    sized = re.fullmatch(r"(.+)\([小中大]颗\)(普通|优质|尖货)?", norm(list_title))
+    wrapped = re.fullmatch(r"(.+)原包(普通|优质|尖货)?", norm(cart_title))
+    return bool(sized and wrapped and sized.groups() == wrapped.groups())
+
+
 def matches_row(card, row, *, clicked=False):
     """缺商户或标题简写必须有本单已验证操作、包装和价格证据补强。"""
     if norm(card["package"]) != norm(row.spec):
@@ -57,7 +64,8 @@ def matches_row(card, row, *, clicked=False):
         return False
     if norm(card["title"]) == norm(row.name) and row.supplier and card["supplier"]:
         return True
-    return bool(clicked and same_title(card["title"], row.name) and row.price is not None
+    return bool(clicked and (same_title(card["title"], row.name) or _cart_display_name(card["title"], row.name))
+                and row.price is not None
                 and Decimal(card["sale_price"]) == row.price)
 
 
@@ -105,6 +113,34 @@ def plus_point(frame, image, spec):
     return points[0]
 
 
+def _sales_below(frame, title, sales):
+    gap = sales.center[1] - title.center[1]
+    return sales.text.startswith("月售") and 0 < gap <= frame.height * .09
+
+
+def observed_title_index(seen, card):
+    """同名商品或标签共存时，使用当前卡片的独立销量行来消歧。"""
+    frame = seen.frame
+    nodes = frame.nodes
+    title = norm(card["title"])
+    if not title:
+        return None
+    matches = [i for i, node in enumerate(nodes) if norm(node.text) == title]
+    if len(matches) == 1:
+        return matches[0]
+    evidence = {i for i in card["evidence"] if type(i) is int and 0 <= i < len(nodes)}
+    matches = [i for i in matches if i in evidence]
+    sales = norm(card.get("monthly_sales")).removeprefix("月售")
+    if sales:
+        labels = [nodes[i] for i in evidence if nodes[i].text.startswith("月售")
+                  and norm(nodes[i].text).removeprefix("月售") == sales]
+        if len(labels) != 1:
+            return None
+        label, = labels
+        matches = [i for i in matches if _sales_below(frame, nodes[i], label)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def substantiate(seen, card):
     """模型读图提出商品身份。校验原文、空间关联及价格后才构成可购买的报价。"""
     frame, image = seen.frame, seen.image
@@ -118,16 +154,19 @@ def substantiate(seen, card):
     price = Decimal(card["sale_price"])
     evidence = {i for i in card["evidence"] if type(i) is int and 0 <= i < len(nodes)}
     require(not any(NOT_FOR_SALE.search(nodes[i].text) for i in evidence), "该商品已售罄或正在补货")
-    title_ids = [i for i, n in enumerate(nodes) if norm(n.text) == norm(card["title"])]
-    if len(title_ids) > 1:
-        title_ids = [i for i in title_ids if i in evidence]
-    require(len(title_ids) == 1, "标题未唯一定位，需查看商品详情")
-    title = nodes[title_ids[0]]
+    title_index = observed_title_index(seen, card)
+    require(title_index is not None, "标题未唯一定位，需查看商品详情")
+    title = nodes[title_index]
+    sales_nodes = [n for n in nodes if n.text.startswith("月售")]
+    next_heading = min((n.center[1] for n in nodes if n.center[1] > title.center[1]
+                        and norm(n.text) == norm(title.text)
+                        and not any(s.center[1] == n.center[1] for s in sales_nodes)
+                        and any(_sales_below(frame, n, s) for s in sales_nodes)), default=frame.height)
     spec_text = norm(card["package"])
     matches = []
     for i, node in enumerate(nodes):
         text = norm(node.text)
-        if (not MEASURE.match(text) or text not in spec_text or title.center[1] >= node.center[1]
+        if (not MEASURE.match(text) or text not in spec_text or not title.center[1] < node.center[1] < next_heading
                 or node.center[1] - title.center[1] >= frame.height * .58):
             continue
         if i not in evidence and not (card["box"][1] <= node.center[1] <= card["box"][3]):
@@ -177,9 +216,9 @@ def substantiate(seen, card):
     return dict(card, title=clean(title.text), supplier=supplier, package=clean(spec.text),
                 observed_package=card["package"], sale_price=number(price),
                 observation_id=seen.id, screenshot=seen.digest, product_image=sha256(crop.tobytes()).hexdigest(),
-                spec_index=idx, price_index=nodes.index(price_node), title_index=title_ids[0], plus=list(point),
+                spec_index=idx, price_index=nodes.index(price_node), title_index=title_index, plus=list(point),
                 photo=describe(seen,title),purchase_label=label,stock_evidence=limit,
-                piece_labels=pack_labels(frame,title_ids[0],idx))
+                piece_labels=pack_labels(frame,title_index,idx))
 
 
 def identifier(source, code, card):

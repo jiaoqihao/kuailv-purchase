@@ -25,11 +25,14 @@ def record(db,t,code,kind,data,*,permanent=False):
                (t["source"],t["store"],code,kind,int(permanent),stamp(),encode(data)))
 
 
-def preference(db,t,code,note):
+def preference(db,t,code,note,*, product="", spec="", search=""):
     require(isinstance(note,str) and 0<len(note.strip())<=240,"请填写长期偏好，最多240字")
     db.execute("""UPDATE agent_memory SET permanent=0 WHERE store=? AND code=?
                   AND permanent=1 AND kind='门店偏好'""",(t["store"],code))
-    record(db,t,code,"门店偏好",{"note":note.strip()},permanent=True)
+    data = {"note":note.strip()}
+    if product and spec and search:
+        data.update(product=product, spec=spec, search=search)
+    record(db,t,code,"门店偏好",data,permanent=True)
 
 
 def forget(db,t,code):
@@ -66,6 +69,11 @@ def _same_package(a, b):
 def repeat_choices(memory):
     """已发货实购线索。单次人工更换优先，但不替代本次库存、规格和价格核实。"""
     return [r["repeat"] for r in memory or () if r.get("repeat")]
+
+
+def preferred_product(memory):
+    return next((r["detail"] for r in memory or () if r.get("scope")=="人工长期偏好"
+                 and r.get("detail", {}).get("product")), {})
 
 
 def repeat_match(memory, card):

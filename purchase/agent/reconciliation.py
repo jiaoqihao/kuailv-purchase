@@ -15,7 +15,7 @@ from ..piece_counts import compact
 from ..plan import fingerprint, number
 from .checkpoint import task, event, transition
 from .identity import norm, same_title
-from .packaging import parse_package, supplied, nstr, decimal, WEIGHTS
+from .packaging import parse_package, supplied, title_unit_weight, nstr, decimal, WEIGHTS
 from .unit_bridge import carton_size, piece_count, size_text
 from .receipt_matching import apply_mapping, order_matches, pending, safe_suggestion
 from .receipts import amount, receipt_hash
@@ -58,6 +58,10 @@ def mapped_size(item, line, equivalent, *, store=None, pieces=None):
     if carton:
         return carton
     try:
+        if line["unit"] in WEIGHTS:
+            pack, note = title_unit_weight(pack, item["name"])
+            if note:
+                return pack.convert(line["unit"]), note
         return supplied(pack,line,1)
     except Review:
         if line["unit"] in {"包","袋"}:

@@ -96,7 +96,7 @@ class SelectionTests(TestCase):
             self.assertEqual(substantiate(seen,card)["purchase_label"],expected)
         i=Image.new("RGB",(1080,2340),"white")
         ImageDraw.Draw(i).rectangle((345,524,492,562),fill=(255,142,5))
-        for ocr,expected in [("最近买过","最近买过"),("高回购",""),("最近买遍","")]:
+        for ocr,expected in [("最近买过","最近买过"),("买过","买过"),("高回购",""),("最近买遍","")]:
             with patch("purchase.visual_cards.region_text",return_value=[(2,3,ocr)]):
                 self.assertEqual(recent_badge(i,505),expected)
         with patch("purchase.visual_cards.region_text",side_effect=Review("无法读图")):

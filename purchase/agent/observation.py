@@ -10,7 +10,7 @@ import re
 from ..android import PACKAGE
 from ..checkout import require
 from ..device import Frame, Review
-from ..mobile import active_layer, failed_search, _search_inputs
+from ..mobile import active_layer, failed_search, _is_home, _search_inputs
 from ..cart_screen import is_cart
 from ..packing import clean
 from ..stores import store_check
@@ -146,7 +146,7 @@ class Observer:
         self.cache = {}
         self.current = None
 
-    def read(self, code, *, previous=None, goal=None, known=(), region=None, force=False):
+    def read(self, code, *, previous=None, goal=None, known=(), region=None, force=False, local_navigation=False):
         self.current = None
         for attempt in range(3):
             raw, image = capture(self.device)
@@ -174,8 +174,18 @@ class Observer:
             require((r - x) * (b - y) <= frame.width * frame.height * .8, "请缩小检查范围")
             pictures.append(image.crop(region).resize(((r - x) * 2, (b - y) * 2)))
             info["zoom_region"] = region
-        key = sha256(encode([digest, info["nodes"], region]).encode()).hexdigest()
-        if force or key not in self.cache:
+        local_page = ""
+        if local_navigation and not force and region is None and not failed_search(frame):
+            if any(n.focused for n in _search_inputs(frame)):
+                local_page = "editor"
+            elif _is_home(frame):
+                local_page = "home"
+            elif is_cart(frame) and "综合排序" not in frame.page.texts:
+                local_page = "cart"
+        key = sha256(encode([digest, info["nodes"], region, local_page]).encode()).hexdigest()
+        if local_page:
+            view, ocr = parse_visual({"page": local_page, "cards": []}, frame), []
+        elif force or key not in self.cache:
             if not frame.nodes or region is not None:
                 try:
                     info["ocr"] = region_text(image, region or (0, 0, frame.width, frame.height))
@@ -187,7 +197,8 @@ class Observer:
                 self.cache.pop(next(iter(self.cache)))
             self.cache[key] = (result, info.get("ocr", []))
         # 候选、操作按钮和已验证搜索词均属于本次观察。缓存只复用原始视觉结果。
-        view, ocr = deepcopy(self.cache[key])
+        if not local_page:
+            view, ocr = deepcopy(self.cache[key])
         self.trace.describe(obs, {**info, "tree": raw.page.tree, "visual": view, "ocr": ocr})
         self.current = Observation(obs, digest, frame, image, view, ocr)
         return self.current

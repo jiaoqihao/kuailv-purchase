@@ -4,8 +4,9 @@ from unittest import TestCase
 
 from purchase.android import Node, Screen, PACKAGE
 from purchase.device import Frame
-from purchase.piece_counts import check_pieces, pack_labels
+from purchase.piece_counts import check_pieces, pack_labels, piece_weight_issue
 from purchase.packing import Product, choices
+from purchase.autocart import _program_allowed
 from purchase.agent.navigation import related_searches
 from purchase.agent.pricing import calculate
 
@@ -37,6 +38,24 @@ class PieceCountTests(TestCase):
         self.assertTrue(check_pieces(line,"鲜品","3枚×6盒").conflict)
         self.assertFalse(check_pieces(line,"满赠5个","240g",("每箱24枚",)).conflict)
         self.assertFalse(check_pieces(dict(self.line,spec="500g/袋"),"组合10枚","1斤").conflict)
+
+    def test_fish_package_total_cannot_override_the_requested_per_fish_range(self):
+        line = dict(name="员工餐-草鱼（5-6斤/条）", qty="10", unit="斤", spec="5-6斤/条")
+        wrong = "鲜 活杀三去净膛草鱼(约2-2.5斤/条)零壹"
+        card = dict(self.card, title=wrong, package="10斤", sale_price="92.5")
+        quotes, failures = calculate(line, [card])
+        self.assertFalse(quotes)
+        self.assertIn("单条重量不符", failures["A"])
+        product = Product(wrong, "甲", "10斤", Decimal(10), "斤", Decimal("92.5"))
+        self.assertFalse(_program_allowed({}, line, product))
+        self.assertIn("未核实单条重量", piece_weight_issue(line, "鲜草鱼", "10斤"))
+        self.assertTrue(piece_weight_issue(line, "草鱼 每条5斤起", "10斤"))
+        self.assertTrue(piece_weight_issue(line, "鲜草鱼(4-6斤/条)", "10斤"))
+        self.assertFalse(piece_weight_issue(line, "活草鱼（2.5–3kg/条）", "10斤"))
+        self.assertFalse(piece_weight_issue(line, "鲜草鱼", "10斤", ("每条约5.5斤",)))
+        good, errors = calculate(line, [dict(card, title="鲜草鱼（5–6斤/条）")])
+        self.assertFalse(errors)
+        self.assertEqual((good[0]["count"], good[0]["actual"]), (1, "10"))
 
     def test_labels_are_local_to_the_product(self):
         f=SimpleNamespace(nodes=[SimpleNamespace(text=t) for t in

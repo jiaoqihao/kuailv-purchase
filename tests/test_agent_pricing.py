@@ -7,6 +7,7 @@ from purchase.agent.catalog import Catalog
 from purchase.agent.checkpoint import initialize
 from purchase.agent.packaging import parse_package, supplied
 from purchase.agent.pricing import calculate, nearest, quote
+from purchase.agent.reconciliation import mapped_size
 from purchase.device import Review
 from tests.test_identity import offer, seen_offer
 
@@ -35,6 +36,48 @@ def history():
 
 
 class AgentPricingTests(TestCase):
+    def test_grouped_fish_matches_case_using_both_bag_count_and_net_weight(self):
+        line = dict(name="巴沙鱼片1kg", qty="1", unit="箱", spec="1kg/袋，一箱10袋")
+        title = "免浆巴沙鱼片(去皮)1kg"
+        spec = "2kg/组(2袋)"
+        product = dict(offer(title,spec,"29.8"), candidate_id="fish")
+        option = quote(line, product)
+        self.assertEqual((option["count"],option["actual"],option["total"]), (5,"1","149"))
+        self.assertEqual(mapped_size({"name":title,"spec":spec},line,False)[0], Fraction(1,5))
+        for mismatched in ("2kg/组","2kg/组(4袋)","2.5kg/组(2袋)"):
+            with self.subTest(spec=mismatched), self.assertRaises(Review):
+                mapped_size({"name":title,"spec":mismatched},line,False)
+
+    def test_same_melon_quantity_uses_cheaper_pack_and_banana_stays_at_five_jin(self):
+        melon = dict(name="客用餐-哈密瓜", qty="20", unit="斤", spec="")
+        cards = [dict(offer("西州蜜优质", pack, price, supplier="席间蔬菜"), candidate_id=pack)
+                 for pack,price in (("4斤","15.76"),("10斤","34.9"),("20斤","65.8"))]
+        quotes, _ = calculate(melon, cards)
+        self.assertEqual([(q["package"], q["total"]) for q in quotes if not q["blocked"]], [("20斤","65.8")])
+        banana = dict(name="客用餐-香蕉", qty="5", unit="斤", spec="")
+        cards = [dict(offer("国产香蕉", pack, price, supplier=supplier, sales=sales), candidate_id=supplier)
+                 for pack, price, supplier, sales in (
+                     ("5斤","19.84","甲","月售30"), ("5斤","19.84","乙","月售300"),
+                     ("10斤","30","丙","月售500"))]
+        quotes, _ = calculate(banana, cards)
+        self.assertEqual([q["supplier"] for q in quotes if not q["blocked"]], ["乙","甲"])
+        tomato = dict(name="员工餐-番茄", qty="13", unit="斤", spec="")
+        tomato_quote = quote(tomato, dict(offer("西红柿 普通","5斤","9.2"), candidate_id="tomato"))
+        self.assertEqual((tomato_quote["count"],tomato_quote["actual"]), (3,"15"))
+
+    def test_hot_dog_ten_bag_option_is_a_carton_equivalent(self):
+        line = dict(name="（补货）蛮香阁热狗香肠（早餐用）", qty="1", unit="箱", spec="10袋/箱")
+        title = "[蛮香阁]原味热狗香肠"
+        carton = dict(offer(title, "1.8kg×10袋", "210", supplier="自营"), candidate_id="carton",
+                      stock_evidence={"limit":9, "text":"仅剩9箱"})
+        two_bags = dict(offer(title, "1.8kg×2袋", "41", supplier="自营"), candidate_id="two")
+        unknown = dict(offer(title, "1.8kg", "16.2", supplier="自营"), candidate_id="unknown")
+        quotes, excluded = calculate(line, [carton, two_bags, unknown])
+        self.assertEqual({q["candidate_id"]:(q["count"], q["actual"], q["total"]) for q in quotes},
+                         {"carton":(1, "1", "210"), "two":(5, "1", "205")})
+        self.assertIn("未明示袋数", excluded["unknown"])
+        self.assertEqual(mapped_size({"name":title, "spec":"1.8kg×2袋"}, line, False)[0], Fraction(1, 5))
+
     def test_title_per_bag_weight_combines_with_sale_count_only_when_unambiguous(self):
         line = {"qty": "6", "unit": "斤", "name": "外婆菜", "spec": ""}
         card = dict(offer(title="[玉峰青竹]湘西外婆菜200g/袋", pack="5袋", price="20"), candidate_id="a")
@@ -62,6 +105,25 @@ class AgentPricingTests(TestCase):
         for bad in ("1-3kg", "5斤/10kg", "1kg×0袋", "100g×6.5件", "约8斤", "10元"):
             with self.assertRaises(Review):
                 parse_package(bad)
+
+    def test_single_bag_uses_unambiguous_title_net_weight_in_purchase_and_receipt(self):
+        line = {"qty": "5", "unit": "斤", "name": "客用餐-红豆", "spec": ""}
+        card = dict(offer(title="东北小红豆（红小豆）2.5kg", pack="1袋", price="26"), candidate_id="a")
+        self.assertEqual(quote(line, card)["actual"], "5")
+        self.assertEqual(mapped_size({"name": card["title"], "spec": "1袋"}, line, False)[0], 5)
+        for title, pack in (("小红豆500g", "5袋"), ("小红豆约500g", "1袋"),
+                            ("小红豆450–500g", "1袋"), ("小红豆500g或600g", "1袋")):
+            with self.subTest(title=title, pack=pack), self.assertRaises(Review):
+                quote(line, dict(card, title=title, package=pack))
+
+    def test_grade_then_familiar_at_comparable_price_then_cheapest(self):
+        line = {"qty": "5", "unit": "斤", "category": "客用餐"}
+        cards = [dict(offer(pack="5斤", price=price), candidate_id=key, quality=grade,
+                      purchase_label=label) for key, grade, price, label in (
+            ("regular", "普通", "8", ""), ("new", "优质", "10", ""),
+            ("too_expensive", "优质", "11", "最近买过"), ("familiar", "优质", "10.5", "买过"))]
+        quotes, _ = calculate(line, cards)
+        self.assertEqual([q["candidate_id"] for q in quotes], ["familiar", "new", "too_expensive", "regular"])
 
     def test_single_stick_weight_is_not_an_extra_package(self):
         for raw in ("1.8kg/根", "1.8 公斤／根", "1800g/根", "3.6斤/根"):

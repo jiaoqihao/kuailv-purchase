@@ -25,6 +25,7 @@ class Catalog:
         self.blocked = set()
         self.unreadable = set()
         self.filled = set()
+        self.current_prices = None
 
     def exclude_portions(self, parts):
         self.filled = {(norm(v["title"]), norm(v["package"])) for v in parts}
@@ -129,6 +130,8 @@ class Catalog:
                             self.selected = None
                 self._store(row)
                 self.visible[key] = row
+                if self.current_prices is not None:
+                    self.current_prices.add(key)
 
     def locate(self, key, seen):
         require(isinstance(key, str) and key in self.cards and key not in self.blocked,

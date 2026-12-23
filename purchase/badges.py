@@ -7,7 +7,7 @@ def recent_badge(image, top):
     if not isinstance(getattr(image,"size",None),tuple) or len(image.size)!=2 or top < 0:
         return ""
     w, h = image.size
-    box = (int(.305*w), max(0, top-int(.018*w)), int(.47*w), min(h,top+int(.078*w)))
+    box = (int(.305*w), max(0, top-int(.018*w)), int(.55*w), min(h,top+int(.078*w)))
     if box[3]-box[1] < .042*w:
         return ""
     badge = image.crop(box).convert("RGB")
@@ -19,17 +19,23 @@ def recent_badge(image, top):
         return ""
     rows = [y for y in range(badge.height) if sum(orange(badge.getpixel((x,y)))
             for x in range(0,badge.width,3)) > .08*badge.width]
-    if len(rows)<.022*w:
+    if len(rows)<.02*w:
         return ""
-    top = box[1]+min(rows)
-    badge=image.crop((round(.311*w),max(0,top-round(.0165*w)),round(.463*w),min(h,top+round(.054*w))))
+    columns = [x for x in range(badge.width) if sum(orange(badge.getpixel((x,y)))
+               for y in rows) > .28*len(rows)]
+    if not columns:
+        return ""
+    margin = max(2, round(.004*w))
+    badge = badge.crop((max(0, min(columns)-margin), max(0, min(rows)-margin),
+                        min(badge.width, max(columns)+margin+1), min(badge.height, max(rows)+margin+1)))
+    from .cards import purchase_label
     from .visual_cards import region_text
     enlarged = badge.resize((badge.width*3,badge.height*3))
     try:
         words = region_text(enlarged,(0,0,*enlarged.size))
     except Review:
         return ""
-    return "最近买过" if any("".join(t.split()) == "最近买过" for _,_,t in words) else ""
+    return purchase_label(t for _,_,t in words)
 
 
 def control_badge(frame, title, spec):

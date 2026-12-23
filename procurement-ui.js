@@ -149,7 +149,8 @@ function reviewPanel(c,panel){
  const ops=toolsRow();
  const blocked=[],pending=[],handled=[],cards=[];
  const unverified=!!c.differences?.cartUnverified;
- if(c.reviews.length&&!unverified){
+ const optional=c.phase==='等待人工付款';
+ if(!optional&&c.reviews.length&&!unverified){
   const all=buttonFor('全部接受',()=>taskChange(c,'accept-all'));
   const estimate=c.reviews.some(v=>!v.manual&&!v.accepted&&isEstimated(v.selected));
   all.disabled=c.reviews.some(blocksAccept)||estimate;
@@ -157,12 +158,12 @@ function reviewPanel(c,panel){
   if(estimate)ops.append(tag('small','估算项请先核实实际包装，再逐项接受或标记人工处理。','attention'));
   else if(all.disabled)ops.append(tag('small','请先核对未核实或冲突的商品，并标记人工处理。'));
  }
- if(!c.takeover||unverified&&c.phase==='等待人工复查')ops.append(buttonFor('人工接管购物车',()=>{
+ if(!optional&&(!c.takeover||unverified&&c.phase==='等待人工复查'))ops.append(buttonFor('人工接管购物车',()=>{
   const message=unverified?'已在快驴逐项核对门店、商品、包装、数量和额外商品，确认接管本单？不会自动下单或付款。':
    '接管后本单将停止自动调整购物车，缺漏和换品请在快驴处理。';
   if(confirm(message))return taskChange(c,'takeover');
  },'quiet'));
- else ops.append(tag('b','已人工接管，自动调整已关闭'));
+ else if(c.takeover)ops.append(tag('b','已人工接管，自动调整已关闭'));
  for(const v of c.reviews){
   const original=v.original,q=v.selected||{},risk=reviewRisk(v);
   const estimated=isEstimated(q),done=v.manual||v.accepted,urgent=blocksAccept(v)||v.verified===false||estimated;
@@ -194,7 +195,7 @@ function reviewPanel(c,panel){
   }
   if(v.preference)card.append(tag('small','长期偏好 · '+v.preference));
   const options=tag('div',''),lineOps=toolsRow();
-  if(!unverified&&!v.accepted&&!v.manual&&!blocksAccept(v)){
+  if(!optional&&!unverified&&!v.accepted&&!v.manual&&!blocksAccept(v)){
    lineOps.append(buttonFor('接受',()=>{
     if(estimated&&!confirm(original.name+' 的数量含估算。已核实实际包装和数量，并接受此建议？'))return;
     return taskChange(c,'accept',v.code);
@@ -202,7 +203,7 @@ function reviewPanel(c,panel){
   }
   lineOps.append(buttonFor('重新挑选',()=>taskChange(c,'reselect',v.code),'quiet'),
    buttonFor('其他候选',()=>showOptions(c,v,options),'quiet'));
-  if(!unverified&&!v.manual)lineOps.append(buttonFor('标记人工处理',()=>{
+  if(!optional&&!unverified&&!v.manual)lineOps.append(buttonFor('标记人工处理',()=>{
    if(confirm('此品项改为人工核对，本单购物车将由你接管。'))return taskChange(c,'manual',v.code);
   },'quiet'));
   lineOps.append(buttonFor('保存长期偏好',()=>{
@@ -212,13 +213,13 @@ function reviewPanel(c,panel){
   if(v.preference)lineOps.append(buttonFor('取消长期偏好',()=>taskChange(c,'forget',v.code),'quiet'));
   card.append(lineOps,options);cards.push(card);
  }
- issueIndex(panel,[['先核实购物车',blocked],['待复查',pending],['已处理，仍请留意差异',handled]]);
+ issueIndex(panel,[[optional?'未核实品项':'先核实购物车',blocked],[optional?'选购差异':'待复查',pending],['已处理，仍请留意差异',handled]]);
  panel.append(ops,...cards);
  const others=extraGoods(c);
  if(others.length){
   panel.append(tag('b','原有或额外商品 · 本单建议金额已排除'));
   for(const r of others)panel.append(tag('p',r.name+' · '+r.spec+' × '+r.count+' · 每份 '+money(r.price)));
-  if(!c.checkedExtra)panel.append(buttonFor('已核对额外商品',()=>taskChange(c,'extra'),'quiet'));
+  if(!optional&&!c.checkedExtra)panel.append(buttonFor('已核对额外商品',()=>taskChange(c,'extra'),'quiet'));
  }
 }
 
@@ -284,10 +285,13 @@ async function changeDeal(c,action,args={}){
 }
 function reviewBeforePayment(c,panel){
  const unverified=!!c.differences?.cartUnverified;
- if(c.reviewNote)panel.append(tag('p',unverified&&c.takeover?'已人工接管，请以快驴实际商品和成交记录为准。':c.reviewNote,unverified?'attention':'subtle'));
- if(c.reviews?.length)reviewPanel(c,panel);
- else packLines(c,panel);
  const ready=c.legacy||c.phase==='等待人工付款';
+ if(ready&&unverified)panel.append(tag('p','付款按快驴实际结算，回填以已付款记录为准。','subtle'));
+ else if(c.reviewNote)panel.append(tag('p',c.reviewNote,unverified?'attention':'subtle'));
+ if(!ready||c.demandOnly){
+  if(c.reviews?.length)reviewPanel(c,panel);
+  else packLines(c,panel);
+ }
  const btn=buttonFor(c.legacy?'旧单已处理':'已付款 · 一键回填商龙',async()=>{
   const msg=c.legacy?'已核实旧单付款及发货情况，允许同店下一单继续？':
     '确认已在快驴完成付款？\n系统先在本地对账，无法匹配的商品可由已配置的模型辅助核对。核对通过后将回填商龙并提交真实发货，漏买项按 0 回填。不会再次扣款。';
@@ -307,7 +311,7 @@ function reviewBeforePayment(c,panel){
    return changeDeal(c,'manual-paid');
  },'quiet'));
  actions.append(btn);
- const paymentRow=toolsRow(tag('b',c.demandOnly?'原单共 '+c.demand.length+' 个品项':unverified?'金额以快驴成交为准':'采购建议合计 '+money(c.total)),actions);
+ const paymentRow=toolsRow(tag('b',c.demandOnly?'原单共 '+c.demand.length+' 个品项':c.total==null||unverified?'金额以快驴成交为准':'采购建议合计 '+money(c.total)),actions);
  paymentRow.classList.add('paymentRow');
  if(!ready&&c.phase==='等待人工复查'){
   panel.append(reviewReminder(c),paymentRow);
@@ -318,6 +322,12 @@ function reviewBeforePayment(c,panel){
    c.legacy?'先核对旧单，避免重复付款。':ready?
    '付款后保持手机解锁。「仅核对」只读成交记录，「一键回填商龙」核对通过后会提交真实发货。':
    '请先复核替代、缺项及数量差异。接管后可在快驴手动调整本单。'));
+ if(ready&&!c.demandOnly&&(c.reviews?.length||c.packs?.length)){
+  const details=disclosure('查看加购记录');
+  if(c.reviews?.length)reviewPanel(c,details);
+  else packLines(c,details);
+  panel.append(details);
+ }
 }
 function receiptChoices(c,panel,canEdit,onDraft=()=>{}){
  const checks=[];
@@ -655,17 +665,17 @@ function renderBuilds(builds,automatic){
   const ops=toolsRow();
   if(c.today&&automatic){
    ops.append(buttonFor('恢复本单加购',()=>{
-    if(confirm(c.order+' · '+c.store+'\n请确认尚未付款，手机已解锁并打开快驴。将重新核对原单和购物车，继续本单加购。已手动改车或已付款请转人工核车。'))
+    if(confirm(c.order+' · '+c.store+'\n请确认尚未付款，手机已解锁并打开快驴。将重新核对原单和购物车，继续本单加购。已手动改车或已付款请转待付款。'))
      return changeDeal(c,'resume-build');
    }));
   }
-  ops.append(buttonFor('转人工核车',()=>{
-   if(confirm(c.order+' · '+c.store+'\n将保留加购记录，停止自动加购，转到人工复查清单。此操作不会付款或发货。'))
+  ops.append(buttonFor('转待付款',()=>{
+   if(confirm(c.order+' · '+c.store+'\n将结束本单自动加购，保留现有记录，转入等待人工付款。'))
     return changeDeal(c,'review-build');
   },'quiet'));
   panel.append(tag('p',!c.today?'已跨日，请先核实原单日期和快驴成交记录。':
-   !automatic?'重新开启自动采购可恢复本单。已手动改车或已付款请转人工核车。':
-   '如已手动调整或已付款，请转人工核车，勿重复加购。','attention'),ops);
+   !automatic?'重新开启自动采购可恢复本单。已手动改车或已付款请转待付款。':
+   '如已手动调整或已付款，请转待付款。','attention'),ops);
   return panel;
  });
  section.replaceChildren(...entries);
@@ -688,6 +698,7 @@ function renderCarts(carts){
    return panel;
   }
   const title=c.legacy?'旧版订单 · 请核对付款状态':c.declared?c.phase:
+    c.phase==='等待人工付款'&&!c.demandOnly?'等待人工付款':
     c.differences?.cartUnverified?(c.phase==='等待人工复查'?'购物车未核实 · 请人工复查':'已人工接管 · 请核对付款状态'):
     c.demandOnly?'采购需求已读取，等待人工采购及付款':
     c.phase==='等待人工复查'?'采购建议 · 请逐项复查':'加购完成，可以人工付款';

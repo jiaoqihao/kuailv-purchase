@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 import re
@@ -66,6 +66,30 @@ class Package:
         if WEIGHTS.keys() & self.amounts.keys():
             result["kg"] = nstr(self.convert("kg", count))
         return result
+
+
+def title_unit_weight(pack, title):
+    """把明确的标题净重与当前销售包装对应起来。"""
+    if WEIGHTS.keys() & pack.amounts.keys() or len(pack.amounts) != 1:
+        return pack, ""
+    unit, count = next(iter(pack.amounts.items()))
+    if unit not in CONTAINERS or count.denominator != 1:
+        return pack, ""
+    text = _unit(title or "")
+    weights = [m for m in MEASURE.finditer(text) if m[2] in WEIGHTS]
+    if len(weights) != 1:
+        return pack, ""
+    weight, = weights
+    prefix, suffix = text[:weight.start()], text[weight.end():]
+    if re.search(r"(?:约|近|不少于|不低于|至少|不超过|最多|[\d.×x*~～\-至–—])[(\[【]*$", prefix):
+        return pack, ""
+    explicit = re.match(r"/" + unit + r"(?:$|[)\]】]|装$)", suffix)
+    single = unit in {"袋", "包"} and count == 1 and re.fullmatch(r"装?[)\]】]?", suffix)
+    amount = Fraction(weight[1])
+    if amount <= 0 or not (explicit or single):
+        return pack, ""
+    return (replace(pack, amounts={**pack.amounts, weight[2]: amount * count}),
+            "按商品标题明确的净重和销售包装份数换算")
 
 
 def parse_package(raw):

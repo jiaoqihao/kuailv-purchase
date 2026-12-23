@@ -25,24 +25,25 @@ test('工作台内联脚本拼装后可解析',()=>{
  const inline=home.split('<script>')[1].split('</script>')[0].replace('/*PROCUREMENT*/',()=>uiText);
  new vm.Script(inline);
 });
-test('未核实购物车只有明确接管才能转待付款，不展示全部接受或错误金额',async()=>{
+test('带有未核实加购记录的待付款单可直接登记成交',async()=>{
  const {section,calls,ctx}=setup();
- const c={order:'A',phase:'等待人工复查',total:null,differences:{cartUnverified:'未核实'},
+ const c={order:'A',phase:'等待人工付款',total:null,differences:{cartUnverified:'未核实'},
   reviews:[{code:'1',original:{name:'菜',qty:'2',unit:'斤'},status:'信息不足',selected:{}}]};
  ctx.reviewBeforePayment(c,section);
  const options=buttons(section).map(b=>b.text);
  assert.ok(!options.includes('全部接受'));
  assert.ok(!options.includes('标记人工处理'));
- assert.ok(!options.includes('已付款 · 一键回填商龙'));
+ assert.ok(!options.includes('人工接管购物车'));
+ assert.ok(options.includes('已付款 · 一键回填商龙'));
  assert.doesNotMatch(walk(section).map(v=>v.text).join(' '),/¥0\.00|null 元/);
- await buttons(section).find(b=>b.text==='人工接管购物车').onclick();
- assert.deepEqual(calls,[['A','review-line','takeover']]);
+ await buttons(section).find(b=>b.text==='我已付款，仅核对').onclick();
+ assert.deepEqual(calls,[['A','manual-paid',undefined]]);
 });
 test('保留本单时提供定向恢复和转人工选项，跨日或关闭自动采购则不能恢复加购',async()=>{
  const {section,calls,ctx}=setup();
  const c={order:'A',store:'测试店',engine:'agent',today:true,phase:'执行加购',updated:'09:00'};
  ctx.renderBuilds([c],true);
- assert.deepEqual(buttons(section).map(b=>b.text),['恢复本单加购','转人工核车']);
+ assert.deepEqual(buttons(section).map(b=>b.text),['恢复本单加购','转待付款']);
  ctx.confirm=()=>false;
  await buttons(section)[0].onclick();
  assert.deepEqual(calls,[]);
@@ -51,7 +52,7 @@ test('保留本单时提供定向恢复和转人工选项，跨日或关闭自�
  assert.deepEqual(calls,[['A','resume-build',undefined]]);
  for(const [today,automatic] of [[false,true],[true,false]]){
   ctx.renderBuilds([{...c,today}],automatic);
-  assert.deepEqual(buttons(section).map(b=>b.text),['转人工核车']);
+  assert.deepEqual(buttons(section).map(b=>b.text),['转待付款']);
  }
  await buttons(section)[0].onclick();
  assert.deepEqual(calls[1],['A','review-build',undefined]);
@@ -76,7 +77,7 @@ test('读取响应体超时可恢复，写请求超时绝不自动重放',async(
  ctx.fetch=async()=>({ok:true,json:async()=>({running:false})});
  assert.equal((await ctx.detailRequest('status',{})).running,false);
 });
-test('浏览器暂停并保留进度，刷新后转人工核车，确认前不能登记付款',
+test('浏览器暂停并保留进度，转待付款后无需二次复查',
  {skip:!process.env.EDI_FIXTURE,timeout:35000},async t=>{
  const {spawn}=require('node:child_process');
  const {once}=require('node:events');
@@ -124,20 +125,17 @@ test('浏览器暂停并保留进度，刷新后转人工核车，确认前不�
   await page.getByRole('button',{name:'恢复本单加购'}).waitFor();
   await page.reload();
   await page.setViewportSize({width:375,height:812});
-  const review=page.getByRole('button',{name:'转人工核车'});
+  const review=page.getByRole('button',{name:'转待付款'});
   await review.waitFor();
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   page.once('dialog',d=>d.accept());
   await review.click();
-  const takeover=page.getByRole('button',{name:'人工接管购物车'});
-  await takeover.waitFor();
   const pay=page.getByRole('button',{name:'已付款 · 一键回填商龙'});
-  assert.equal(await pay.isDisabled(),true);
-  await page.reload();
-  await takeover.waitFor();
-  page.once('dialog',d=>d.accept());
-  await takeover.click();
   await page.getByRole('button',{name:'我已付款，仅核对'}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'人工接管购物车'}).count(),0);
+  assert.equal(await pay.isEnabled(),true);
+  await page.reload();
+  await pay.waitFor();
   assert.equal(await pay.isEnabled(),true);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   assert.deepEqual(posts.filter(s=>/backfill|paid|ship-deal/.test(s)),[]);

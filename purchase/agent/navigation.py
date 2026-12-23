@@ -8,10 +8,11 @@ import re
 from ..cart_screen import is_cart
 from ..checkout import require
 from ..device import Review
-from ..mobile import active_layer, failed_search, _is_home, _query_visible, _search_inputs, _tab_point
+from ..mobile import active_layer, failed_search, _home_search_controls, _is_home, _query_visible, _search_inputs, _tab_point
 from ..packing import clean
 from ..stores import store_check
 from .intent import query
+from .identity import observed_title_index
 from .observation import safe_frame
 
 UNSAFE = re.compile(r"支付|付款|结算|下单|购买|收货|退款|售后|退货|删除|清空|加购|发货|确认|加入|[+＋]")
@@ -19,7 +20,6 @@ SPEC = {"选规格", "规格", "更多规格", "全部规格", "展开规格", "
 SUPPLIERS = {"其他供应商", "其他报价", "更多报价", "更多商家", "其他商家"}
 SORT = {"综合排序", "销量", "销量优先", "按销量", "价格"}
 DISMISS = {"关闭", "我知道了", "暂不", "稍后再说", "暂不更新"}
-EDITOR = {"搜索", "搜索商品", "搜商品"}
 
 
 class StaleNavigation(Review):
@@ -116,12 +116,12 @@ def _owner(seen, idx):
     n = seen.frame.nodes[idx]
     possible = []
     for c in seen.view["cards"]:
-        if not c["title"]:
+        i = observed_title_index(seen, c)
+        if i is None or i not in c["evidence"]:
             continue
-        for i in c["evidence"]:
-            x = seen.frame.nodes[i]
-            if clean(x.text) == clean(c["title"]) and x.center[1] < n.center[1]:
-                possible.append((x.center[1], c["title"]))
+        x = seen.frame.nodes[i]
+        if x.center[1] < n.center[1]:
+            possible.append((x.center[1], c["title"]))
     return max(possible)[1] if possible else ""
 
 
@@ -201,21 +201,20 @@ class Navigator:
                 if not buttons and hasattr(self.device, "submit_search"):
                     buttons.append(Button("keyboard", "键盘搜索", fields[0].center))
         elif _is_home(f):
-            for n in f.nodes:
-                if n.text in EDITOR and n.center[1] < .25*f.height:
-                    node_button(n, "focus", "搜索商品")
+            for n in _home_search_controls(f):
+                node_button(n, "focus", "搜索商品")
         elif page in {"results", "spec"} and "综合排序" in f.page.texts:
             field = _header(f)
             if field:
                 node_button(field, "focus", "搜索框 · " + field.text)
-            titles = {(clean(c["title"]), i) for c in seen.view["cards"] for i in c["evidence"]}
+            titles = {i for c in seen.view["cards"] if (i := observed_title_index(seen, c)) in c["evidence"]}
             for index, n in enumerate(f.nodes):
                 if n.text in SORT and n.center[1] < .55*f.height:
                     node_button(n, "sort")
                 elif n.text in SPEC | SUPPLIERS and .10*f.height < n.center[1] < .92*f.height:
                     owner = _owner(seen, index)
                     node_button(n, "expand", n.text + (" · " + owner if owner else ""))
-                elif ((clean(n.text), index) in titles and .15*f.height < n.center[1] < .88*f.height
+                elif (index in titles and .15*f.height < n.center[1] < .88*f.height
                       and len(clean(n.text)) >= 2 and n.text not in SORT | SPEC | SUPPLIERS):
                     node_button(n, "detail", "商品详情 · " + n.text)
                 elif n.text in {"购物车", "查看购物车", "\ue012"} and n.center[1] > .7*f.height:

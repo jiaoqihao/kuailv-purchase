@@ -3,7 +3,7 @@ import json
 import re
 
 from ..device import Review
-from ..piece_counts import LABEL, DESCRIBED, compact
+from ..piece_counts import LABEL, DESCRIBED, compact, piece_weight_label
 from .identity import norm
 
 
@@ -26,7 +26,7 @@ def package_text(labels, card):
         if re.search("赠|送|每满|限购|套餐|样品|其他规格|随机|或|不同规格",text):
             continue
         for part in re.split(r"[,，。;；、]",compact(text).removeprefix("商品介绍:")):
-            if LABEL.fullmatch(part) or DESCRIBED.fullmatch(part):
+            if LABEL.fullmatch(part) or DESCRIBED.fullmatch(part) or piece_weight_label(part):
                 result.append(part)
     return tuple(dict.fromkeys(result))
 

@@ -21,6 +21,7 @@ from .ledger import Ledger, Progress, request_hash, source_key
 from . import cancellation
 from .mobile import MobileShop
 from .packing import Bundle, Pack, Product, automatic_choice, choices, clean, exact_name, matches_pack, suggestion
+from .piece_counts import piece_weight_issue
 from .plan import CATEGORIES, configured_store, fingerprint, local_stores, number
 from .product_rules import RICE, fixed_rice, title_issue
 
@@ -111,7 +112,7 @@ def _program_line(store, line):
 
 def _program_allowed(store, line, product):
     # 同品模型的判断不能替代明确的品种及单袋重量要求。
-    if title_issue(line, product.name, store):
+    if title_issue(line, product.name, store) or piece_weight_issue(line, product.name, product.spec, product.piece_labels):
         return False
     if not line.get("_fixed_rice"):
         return True

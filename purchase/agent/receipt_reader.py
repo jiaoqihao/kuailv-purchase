@@ -66,6 +66,11 @@ def _visible_frame(frame):
     return tuple((n.text,n.bounds) for n in frame.nodes)
 
 
+def _list_entries(entries):
+    # 广告、倒计时和背景层会刷新。订单卡片按门店、时间、状态、件数和金额来对齐。
+    return tuple((x["store"],x["at"],x["status"],x["count"],x["total"]) for x in entries)
+
+
 def _transaction_fields(receipt):
     """同一笔详情在相邻页面出现时，截图编号和证据坐标可能不同。"""
     value = {k:v for k,v in receipt.items() if k not in {"screenshots","evidence","list","items"}}
@@ -102,7 +107,8 @@ class ReceiptReader:
             require(kind == "orders" and text in OPEN and not is_detail(frame), "不是已核实的订单入口")
         fresh = self._read()
         current = fields(fresh) if kind == "expand" else list(fresh.nodes)
-        require(node in current and (kind != "time" or _visible_frame(fresh) == _visible_frame(frame)),
+        require(node in current and (kind != "time" or is_listing(fresh)
+                and _list_entries(orders(fresh)) == _list_entries(orders(frame))),
                 "打开订单前页面已刷新，请重新读取")
         x,y = node.center
         require(not any(n.bounds[0] <= x <= n.bounds[2] and n.bounds[1] <= y <= n.bounds[3]
@@ -231,6 +237,7 @@ class ReceiptReader:
                 return list(found.values()), ["仅能打开当前详情，请核对是否存在拆单或分批付款"]
         self._top(False)
         last = None
+        page_index = 0
         for _ in range(80):
             f = self._read()
             entries = orders(f)
@@ -242,7 +249,7 @@ class ReceiptReader:
                 if norm(slot["store"]) != norm(t["store"]) or not start <= time_value(slot["at"]) <= end:
                     continue
                 # 同时同价同件数的两笔订单也可能分页显示。仅跳过原屏的同一行。
-                location = (fingerprint,index)
+                location = (page_index, _list_entries(entries), index)
                 if location in scanned:
                     continue
                 if not .15*f.height < slot["node"].center[1] < .93*f.height:
@@ -271,13 +278,14 @@ class ReceiptReader:
                 fresh = self._read()
                 require(is_listing(fresh), "未能安全返回全部订单")
                 scanned.add(location)
-                if _visible_frame(fresh) != fingerprint:
+                if _list_entries(orders(fresh)) != _list_entries(entries):
                     break
             else:
                 if (entries and all(time_value(e["at"]) < start for e in entries)
                     or {"没有更多了", "暂无订单", "没有更多订单"} & set(f.page.texts)):
                     break
                 self.device.scroll(forward=True)
+                page_index += 1
                 continue
             last = None
         else:

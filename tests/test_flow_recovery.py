@@ -34,7 +34,10 @@ class WorkbenchRecoveryTests(TestCase):
     def interrupted(self):
         self.case.store["lines"].append(dict(self.case.line, name="紫甘蓝", query="紫甘蓝",
                                               item_code="02", row=3))
-        self.assertEqual(self.pipe.process(self.case.plan, lambda *_: None)[0], "review")
+        def interrupt(stage, message):
+            if "标价合计" in message:
+                raise Review("模拟结束前中断")
+        self.assertEqual(self.pipe.process(self.case.plan, interrupt)[0], "review")
         entry, = self.status()["interruptedBuilds"]
         self.assertEqual(entry["order"], self.order)
         return dict(order=entry["order"], ticket=entry["ticket"])
@@ -60,7 +63,7 @@ class WorkbenchRecoveryTests(TestCase):
         self.assertFalse(self.home.carts.pending())
         self.pipe.session.ship.assert_not_called()
 
-    def test_transfer_does_not_touch_phone_and_needs_explicit_review(self):
+    def test_transfer_goes_directly_to_payment_without_touching_phone(self):
         req = self.interrupted()
         trace = list(self.case.phone.trace)
         with self.assertRaises(Review):
@@ -69,15 +72,10 @@ class WorkbenchRecoveryTests(TestCase):
         self.assertFalse(state["interruptedBuilds"])
         c, = state["manualCarts"]
         self.assertIsNone(c["total"])
-        self.assertEqual((c["phase"], len(c["reviews"])), (Phase.REVIEW, 2))
+        self.assertEqual((c["phase"], len(c["reviews"])), (Phase.PAYMENT, 2))
         self.assertTrue(c["differences"]["cartUnverified"])
-        with self.assertRaises(ValueError):
-            self.home.dispatch("one-click-backfill", dict(order=self.order, ticket=c["ticket"]))
         with self.assertRaises(Review):
             self.home.dispatch("review-build", req)
-        state = self.home.dispatch("review-line", dict(order=self.order, ticket=c["ticket"], op="takeover"))
-        c, = state["manualCarts"]
-        self.assertEqual(c["phase"], Phase.PAYMENT)
         self.assertNotIn("declared", c)
         self.assertEqual(trace, self.case.phone.trace)
         self.pipe.session.ship.assert_not_called()
@@ -88,7 +86,7 @@ class WorkbenchRecoveryTests(TestCase):
         prior = self.case.phone.counts.copy()
         target = req["order"], req["ticket"]
         with cancellation.Control(resume_build=target).scope():
-            self.assertEqual(self.pipe.process(self.case.plan, lambda *_: None)[0], "review")
+            self.assertEqual(self.pipe.process(self.case.plan, lambda *_: None)[0], "awaiting_confirmation")
         self.assertEqual(prior, self.case.phone.counts)
         self.assertNotIn(("clear",), self.case.phone.trace)
         self.assertIsNone(checkpoint.task(self.db, checkpoint.order_source("NEXT")))
