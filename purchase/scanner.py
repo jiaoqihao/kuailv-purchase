@@ -52,6 +52,7 @@ class Scanner:
         self.due = None
         self.state = dict(
             purchase_engine=engine, running_engine=engine, auto_purchase=automatic,
+            running_auto_purchase=automatic,
             payment="manual" if self.payments or interactive else "cart",
             approval=None,
             scan_time="20:00",
@@ -74,7 +75,7 @@ class Scanner:
             if self.control:
                 with self.control.lock:
                     extra = dict(cancelToken=self.control.token, activeOrder=self.control.order,
-                                 cancelling=self.control.requested)
+                                 cancelling=self.control.requested, takingOver=self.control.takeover)
             busy = ([self.active_writeback] if self.active_writeback else []) + list(self.writebacks)
             return dict(
                 self.state,
@@ -199,24 +200,28 @@ class Scanner:
                     self._show_engine(previous)
                     self.lock.notify_all()
 
-    def stop_purchase(self, token, *, preserve=False):
+    def stop_purchase(self, token, *, preserve=False, takeover=False):
         with self.lock:
             if not self.interactive or not self.control:
                 raise ValueError("当前没有可撤销的采购任务")
-            self.control.stop(token, preserve=preserve)
-            self.state.update(message="正在停止采购，等待当前操作结束…")
+            if takeover and not self.state["running_auto_purchase"]:
+                raise ValueError("当前正在读取人工采购需求")
+            self.control.stop(token, preserve=preserve, takeover=takeover)
+            self.state.update(message="正在转人工采购，等待当前操作结束…" if takeover else
+                              "正在停止采购，等待当前操作结束…")
             self.lock.notify_all()
             return self.status()
 
-    def start(self, *, expected_auto=None, retry=None, resume_build=None):
+    def start(self, *, expected_auto=None, retry=None, resume_build=None, manual=False):
         with self.lock:
             if expected_auto is not None and expected_auto is not self.state["auto_purchase"]:
                 raise ValueError("自动采购设置已改变，请核对当前开关后重试")
-            if (retry or resume_build) and self.state["running"]:
+            if (retry or resume_build or manual) and self.state["running"]:
                 raise ValueError("请等当前任务结束后再重新采购")
             if not self.state["running"]:
-                self._require_model()
-                self._queue("手动", retry=retry, resume_build=resume_build)
+                if not manual:
+                    self._require_model()
+                self._queue("手动", retry=retry, resume_build=resume_build, manual=manual)
                 self.lock.notify()
             return self.status()
 
@@ -228,11 +233,13 @@ class Scanner:
             self.state["running"] = True
             self.lock.notify_all()
 
-    def _queue(self, trigger, *, scan=True, retry=None, resume_build=None):
+    def _queue(self, trigger, *, scan=True, retry=None, resume_build=None, manual=False):
         self.pending = scan
         self.last_progress = time.monotonic()
         self.payment_deadline = None
         self.control = cancellation.Control(retry, resume_build=resume_build) if scan and self.interactive else None
+        if scan:
+            self.state["running_auto_purchase"] = self.state["auto_purchase"] and not manual
         if trigger == "定时":
             self.last_daily = self.due.date()
             self._schedule()
@@ -243,7 +250,7 @@ class Scanner:
             stage=0,
             events=[],
             trigger=trigger,
-            message=("正在启动采购" if self.state["auto_purchase"] else "正在读取采购需求")
+            message=("正在启动采购" if self.state["running_auto_purchase"] else "正在读取采购需求")
                     if scan else "正在核对已确认付款的订单",
             count=self.state["count"] + 1,
             updated=clock(),
@@ -299,9 +306,9 @@ class Scanner:
                             runner.model_config = self.get_config()
                         runner.wait_for_payment = lambda released: self.wait_for_payment(released,runner)
                         runner.purchase_engine = self.state["purchase_engine"]
-                        runner.auto_purchase = self.state["auto_purchase"]
+                        runner.auto_purchase = self.state["running_auto_purchase"]
                         runner.on_engine = self._show_engine
-                        if not order:
+                        if not order and runner.auto_purchase:
                             self._require_model()
                     if order:
                         result, message = runner.run(self.report, confirmed_order=order)
@@ -309,7 +316,7 @@ class Scanner:
                         with self.control.scope():
                             cancellation.check()
                             result, message = runner.run(self.report)
-                            if result not in {"withdrawn", "paused"}:
+                            if result not in {"withdrawn", "paused", "taken_over"}:
                                 self.control.focus("")
                     else:
                         result, message = runner.run(self.report)

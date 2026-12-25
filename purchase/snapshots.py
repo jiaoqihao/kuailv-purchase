@@ -11,6 +11,11 @@ from .ledger import request_hash
 from .packing import clean
 from .plan import fingerprint, number
 from .agent import checkpoint
+from .agent.schemas import Phase, encode
+
+
+BUILD_PHASES = {Phase.QUEUED, Phase.INTENT, Phase.SEARCH, Phase.CANDIDATES,
+                Phase.COMPARE, Phase.ADD, Phase.AUDIT, Phase.PAUSE}
 
 
 def initialize(db):
@@ -98,25 +103,49 @@ def publish(db, source, store, order, payload):
         db.execute("DELETE FROM cart_builds WHERE source=?", (source,))
 
 
-def publish_demand(db, source, store, order, lines):
+def publish_demand(db, source, store, order, lines, *, takeover=False):
     """只保存原单，不生成购物车商品、数量或金额。沿用同店待付与发货保护。"""
-    from .agent.schemas import Phase, encode
-    payload = encode(dict(signature=signature(store,lines), original=lines, packs=[],
+    sig = signature(store, lines)
+    payload = encode(dict(signature=sig, original=lines, packs=[],
                           doc=dict(order=order, day=lines[0]["order_date"][:10],
                                    basis="demand", paid=False, total=None)))
     with db:
-        require(not building_order(db,store["app"]), "该门店有未核实的加购进度，请先核对原单")
-        require(checkpoint.task(db,source)["phase"] == Phase.QUEUED,
-                "原单已有采购进度，请先核实，未覆盖原单")
-        checkpoint.transition(db,source,Phase.PAYMENT,"已读取采购需求，等待人工采购及付款")
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        owner = building_order(db, store["app"])
+        task = checkpoint.task(db, source)
+        require(task and task["store"] == clean(store["app"]) and task["signature"] == sig
+                and not task["declared"], "原单、门店或付款状态已有变化，请刷新后核对")
+        existing = None
+        if takeover:
+            require(owner in (None, order), "该门店另有加购中的订单，请先核对原单")
+            existing = db.execute("SELECT stage,receipt FROM purchase_runs WHERE source=?", (source,)).fetchone()
+            require((not existing and task["phase"] in BUILD_PHASES) or
+                    (existing == ("cart_ready", None) and task["phase"] in {Phase.REVIEW, Phase.PAYMENT}),
+                    "本单状态已变化，不能转人工采购")
+            db.execute("UPDATE agent_tasks SET takeover=1 WHERE source=?", (source,))
+            checkpoint.event(db, source, "转人工采购", dict(previous=task["phase"]))
+            note = "已转人工采购，请先核对快驴购物车中已有商品"
+        else:
+            require(not owner, "该门店有未核实的加购进度，请先核对原单")
+            require(task["phase"] == Phase.QUEUED and not task["takeover"],
+                    "原单已有采购进度，请先核实，未覆盖原单")
+            note = "已读取采购需求，等待人工采购及付款"
+        checkpoint.transition(db, source, Phase.PAYMENT, note)
         db.execute("UPDATE agent_items SET phase=?,updated=? WHERE source=?", (Phase.PAYMENT,stamp(),source))
-        checkpoint.event(db,source,"读取采购需求",dict(count=len(lines),auto_purchase=False))
-        publish(db,source,store,order,payload)
+        checkpoint.event(db, source, "读取采购需求", dict(count=len(lines), auto_purchase=False))
+        if existing:
+            require(db.execute("""UPDATE manual_carts SET payload=?,ticket=?
+                WHERE source=? AND order_id=? AND store=? AND confirmed IS NULL""",
+                (payload, secrets.token_urlsafe(24), source, order, task["store"])).rowcount == 1,
+                "本单付款清单已变化，请刷新后核对")
+            db.execute("DELETE FROM cart_builds WHERE source=?", (source,))
+        else:
+            publish(db, source, store, order, payload)
 
 
 def publish_program_selection(db, source, store, order, lines, supplied, items, problems):
     """把已选方案作为付款前参考，实购份数和金额由付款凭据提供。"""
-    from .agent.schemas import Phase, encode
     by_code = {line["item_code"]: line for line in supplied}
     packs = []
     for item in items:
@@ -152,7 +181,6 @@ def load_document(db, source, store, order, day, lines):
 
 def interrupted_builds(db):
     """只列出仍由本单持有、尚未发布或声明付款的购物车。扫描期间由工作台隐藏。"""
-    from .agent.schemas import Phase
     rows = db.execute("""SELECT b.order_id,b.store,t.engine,t.phase,t.updated,t.message,t.signature,t.version,
                         t.source,(SELECT MAX(id) FROM agent_events e WHERE e.source=t.source),
                         json_extract(t.original,'$.lines[0].order_date')
@@ -167,9 +195,7 @@ def interrupted_builds(db):
                           AND json_valid(t.original)
                         ORDER BY t.updated""")
     for order, store, engine, phase, updated, message, sig, version, source, event, day in rows:
-        if source != checkpoint.order_source(order) or phase not in {
-                Phase.QUEUED, Phase.INTENT, Phase.SEARCH, Phase.CANDIDATES, Phase.COMPARE,
-                Phase.ADD, Phase.AUDIT, Phase.PAUSE}:
+        if source != checkpoint.order_source(order) or phase not in BUILD_PHASES:
             continue
         yield dict(order=order, store=store, engine=engine, phase=phase, updated=updated,
                    message=message, today=isinstance(day, str) and day[:10] == stamp()[:10],
@@ -199,7 +225,6 @@ class ManualCarts:
     def _recover_legacy(db):
         # 升级前已声明付款、尚未发货的订单需重读成交记录，保留原声明时间和同店保护。
         from .agent.recordbook import declare
-        from .agent.schemas import Phase
         rows=db.execute("""SELECT m.source,m.order_id,m.ticket,m.confirmed,m.store
             FROM manual_carts m JOIN purchase_runs p ON m.source=p.source
             WHERE m.confirmed IS NOT NULL AND p.stage='cart_ready'""").fetchall()
@@ -218,7 +243,6 @@ class ManualCarts:
     @staticmethod
     def _advance_reviewed_carts(db):
         """旧版仍在付款前复查的清单直接进入待付款，保留原单和报告。"""
-        from .agent.schemas import Phase
         with db:
             if not db.in_transaction:
                 db.execute("BEGIN IMMEDIATE")

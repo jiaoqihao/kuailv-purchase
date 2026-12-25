@@ -135,7 +135,7 @@ test('采购运行中撤销，保留已加商品并阻止后续点击', {skip:!p
  });
 });
 
-test('关闭自动采购只读需求，自己付款后按购买记录生成回填预览', {skip:!process.env.EDI_FIXTURE,timeout:36000},async t=>{
+test('本次人工采购只读需求，自己付款后按购买记录生成回填预览', {skip:!process.env.EDI_FIXTURE,timeout:36000},async t=>{
  const boot=[
    "import workbench as w,tempfile",
    "from tests.test_direct import DirectTests",
@@ -151,7 +151,7 @@ test('关闭自动采购只读需求，自己付款后按购买记录生成回�
    "        case.store['app']='演练东店'",
    "        case.line.update(name='员工餐-豆皮',qty='2',unit='斤')",
    "        self.session.ship=Mock(side_effect=AssertionError('不应发货'))",
-   "        assert not self.auto_purchase",
+   "        assert confirmed_order or not self.auto_purchase",
    "        if confirmed_order:",
    "            at=task(self.db,order_source(confirmed_order))['declared']",
    "            self.phone=ReceiptPhone([dict(name='豆皮',spec='250g/袋',count=2,net='12.50',listed='6.25')],at)",
@@ -168,8 +168,8 @@ test('关闭自动采购只读需求，自己付款后按购买记录生成回�
  const url=line.toString().match(/http:\/\/127\.0\.0\.1:\d+\//)[0];
  await openSession(true,async page=>{
    await page.goto(url);
-   await page.getByRole('switch',{name:'自动采购'}).click();
-   await page.getByRole('button',{name:'读取采购需求'}).click();
+   const automatic=page.getByRole('switch',{name:'自动采购'});
+   await page.getByRole('button',{name:'本次人工采购'}).click();
    const panel=page.locator('#manualCarts');
    await panel.filter({hasText:'等待人工采购及付款'}).waitFor({timeout:10000});
    const demand=panel.getByRole('table',{name:'原始采购需求'});
@@ -177,6 +177,7 @@ test('关闭自动采购只读需求，自己付款后按购买记录生成回�
    assert.equal(await demand.locator('tbody td').last().innerText(),'2斤');
    assert.doesNotMatch(await panel.innerText(),/实配|加购完成|建议合计|¥/);
    assert.doesNotMatch(await page.locator('#steps').innerText(),/比价|加购/);
+   assert.equal(await automatic.getAttribute('aria-checked'),'true');
    const undo=panel.getByRole('button',{name:'撤销本次采购'});
    const a=await undo.boundingBox(),b=await panel.getByRole('button',{name:'我已付款'}).boundingBox();
    assert.ok(a.x+a.width<=b.x);
@@ -188,6 +189,8 @@ test('关闭自动采购只读需求，自己付款后按购买记录生成回�
    await panel.waitFor({state:'hidden',timeout:6500});
    await page.locator('#orders .tag').filter({hasText:'已撤销'}).waitFor();
    await page.reload();
+   await automatic.click();
+   await page.getByRole('button',{name:'读取采购需求'}).waitFor();
    page.once('dialog',d=>d.accept());
    await page.getByRole('button',{name:'重新采购',exact:true}).click();
    await demand.waitFor({timeout:8000});

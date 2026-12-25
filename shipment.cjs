@@ -21,8 +21,10 @@ async function findOrder(page,doc,query=false){
   check(await row.count()===1 && await field.inputValue()===doc.order,'找不到唯一的原始单据');
   const heads=(await list.locator('.el-table__header-wrapper th:not(.gutter)').allInnerTexts()).map(x=>x.trim());
   const cells=(await row.locator('td').allInnerTexts()).map(x=>x.trim());
+  const before=['未处理','待发货'],after=['已发货','已收货','已完成'];
+  const allowed=query==='state'?[...before,...after]:query?after:before;
   check(cells[heads.indexOf('订单单号')]===doc.order
-    && (query?['已发货','已收货','已完成'].includes(cells[heads.indexOf('订单状态')]):['未处理','待发货'].includes(cells[heads.indexOf('订单状态')]))
+    && allowed.includes(cells[heads.indexOf('订单状态')])
     && iso(cells[heads.indexOf('订货日期')]||'')===doc.day,'原单状态或订货日期已变化，停止发货');
   const state=cells[heads.indexOf('订单状态')];
   await row.locator('td').nth(heads.indexOf('订货日期')).dblclick();
@@ -81,7 +83,9 @@ function priceShown(actual,expected){
   const digits=Math.max(2,(String(actual).trim().split('.')[1]||'').length);
   if(digits>6)return false;
   const scale=10n**BigInt(6-digits);
-  return value===nearest(target,scale)*scale;
+  // 平台反算单价时，半分可能显示相邻的较低值。数量和价税合计仍逐行精确校验。
+  const tie=2n*(target%scale)===scale;
+  return value===nearest(target,scale)*scale || (tie && value===target/scale*scale);
 }
 function requireReceipt(doc){
   check(doc?.paid===true && doc.basis==='receipt' && Array.isArray(doc.references) && doc.references.length
@@ -133,8 +137,13 @@ async function verify(rows){
 }
 async function ship(page,doc){
   requireReceipt(doc);
-  await findOrder(page,doc);
-  await fillOrder(page,doc);
+  try {
+    await findOrder(page,doc);
+    await fillOrder(page,doc);
+  } catch(error) {
+    const message=error instanceof Notice?error.message:'预填或读回明细中断';
+    throw new Notice('发货按钮未提交，'+message);
+  }
   await sendOrder(page,doc);
 }
 async function status(page,doc){
@@ -144,6 +153,12 @@ async function status(page,doc){
   await verify(await lines(page,doc));
   return 'shipped';
 }
+async function readState(page,doc){
+  requireReceipt(doc);
+  const state=await findOrder(page,doc,'state');
+  await lines(page,doc);
+  return state;
+}
 async function fillOrder(page,doc){
   await lines(page,doc);
   if(await page.getByText('同意',{exact:true}).filter({visible:true}).count()){
@@ -152,7 +167,7 @@ async function fillOrder(page,doc){
   await page.getByText('发货',{exact:true}).first().waitFor();
   for(const {cell,item} of await lines(page,doc)){
     if(!await cell('发货数量').locator('input').count()) await cell('编辑状态').click();
-    for(const [key,value] of [['发货数量',item.qty],['含税单价',item.price]]){
+    async function editable(key,value){
       detail(page);
       const field=cell(key).locator('input:visible');
       if(!await field.count()){
@@ -168,16 +183,20 @@ async function fillOrder(page,doc){
       await page.getByText(doc.order,{exact:true}).filter({visible:true}).click();
       await page.waitForTimeout(400);
     }
+    await editable('发货数量',item.qty);
     const amount=cell('价税合计').locator('input:visible');
     const quantity=cell('发货数量').locator('input:visible');
     if(await quantity.count() && fixed(await quantity.inputValue())===fixed(item.qty) &&
-       await amount.count() && await amount.isEditable() && cents(await amount.inputValue())!==cents(item.amount)){
-      await amount.click();
-      await amount.selectText();
-      await amount.pressSequentially(item.amount,{delay:95});
-      await amount.press('Tab');
-      await page.waitForTimeout(400);
+       await amount.count() && await amount.isEditable()){
+      if(cents(await amount.inputValue())!==cents(item.amount))await editable('价税合计',item.amount);
+      // 商龙用逐行合计反算并显示单价。保留成交实付到分，避免先舍入单价造成差额。
+      try{await verify([{cell,item}]);continue;}
+      catch(error){if(!(error instanceof Notice))throw error;}
     }
+    await editable('含税单价',item.price);
+    if(await quantity.count() && fixed(await quantity.inputValue())===fixed(item.qty) &&
+       await amount.count() && await amount.isEditable() && cents(await amount.inputValue())!==cents(item.amount))
+      await editable('价税合计',item.amount);
     await verify([{cell,item}]);
   }
   await verify(await lines(page,doc));
@@ -188,4 +207,4 @@ async function sendOrder(page,doc){
   await page.getByText('取消发货',{exact:true}).first().waitFor();
   await verify(await lines(page,doc));
 }
-module.exports={ship,status,requireReceipt};
+module.exports={ship,status,readState,requireReceipt};

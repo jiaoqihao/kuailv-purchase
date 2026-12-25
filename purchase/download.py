@@ -94,6 +94,13 @@ class DownloadSession:
             self._request(Path(temp), document["day"], document)
 
     def status(self, document):
+        return self._supplier_state(document)
+
+    def inspect_state(self, document):
+        """Read the exact order's current state without accepting it as shipped."""
+        return self._supplier_state(dict(document, inspectState=True))
+
+    def _supplier_state(self, document):
         if self.mode not in {"direct","production"} or document.get("basis")!="receipt":
             raise ValueError("查询需要已核实的订单号和成交依据")
         with tempfile.TemporaryDirectory() as temp:

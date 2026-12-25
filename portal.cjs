@@ -99,7 +99,8 @@ async function serve(input, output, launch=launchSession, allowShipment=false, c
           if(query){
             check(allowShipment && query.day===day,'当前模式不允许查询发货状态');
             stage='只读核实商龙发货结果';
-            const state=await require('./shipment.cjs').status(page,query);
+            const api=require('./shipment.cjs');
+            const state=await (query.inspectState===true?api.readState(page,query):api.status(page,query));
             await fs.writeFile(path.join(dir,'status.json'),JSON.stringify({day,order:query.order,state}),{flag:'wx'});
           }else{
             stage='筛选指定日期未处理订单';

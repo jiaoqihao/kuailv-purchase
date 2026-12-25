@@ -318,7 +318,8 @@ function reviewBeforePayment(c,panel){
   return;
  }
  panel.append(paymentRow,
-  tag('small',c.demandOnly?'请按需求自行在快驴选购并付款。付款后可先核对购买记录，或选择一键回填并发货。':
+  tag('small',c.demandOnly?(c.takeover?'请先核对购物车已有商品，再在快驴完成采购及付款。':'请按需求自行在快驴选购并付款。')+
+   '付款后连接并解锁手机，打开快驴，再点击「已付款 · 一键回填商龙」。':
    c.legacy?'先核对旧单，避免重复付款。':ready?
    '付款后保持手机解锁。「仅核对」只读成交记录，「一键回填商龙」核对通过后会提交真实发货。':
    '请先复核替代、缺项及数量差异。接管后可在快驴手动调整本单。'));
@@ -700,7 +701,7 @@ function renderCarts(carts){
   const title=c.legacy?'旧版订单 · 请核对付款状态':c.declared?c.phase:
     c.phase==='等待人工付款'&&!c.demandOnly?'等待人工付款':
     c.differences?.cartUnverified?(c.phase==='等待人工复查'?'购物车未核实 · 请人工复查':'已人工接管 · 请核对付款状态'):
-    c.demandOnly?'采购需求已读取，等待人工采购及付款':
+    c.demandOnly?(c.takeover?'已转人工采购 · 等待付款':'采购需求已读取，等待人工采购及付款'):
     c.phase==='等待人工复查'?'采购建议 · 请逐项复查':'加购完成，可以人工付款';
   const head=tag('div','','orderTitle');
   head.append(tag('h2',title),tag('small',(c.demandOnly?'人工采购':engineNames[c.engine])+' · '+c.created));

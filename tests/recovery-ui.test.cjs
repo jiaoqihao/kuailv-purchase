@@ -77,7 +77,7 @@ test('读取响应体超时可恢复，写请求超时绝不自动重放',async(
  ctx.fetch=async()=>({ok:true,json:async()=>({running:false})});
  assert.equal((await ctx.detailRequest('status',{})).running,false);
 });
-test('浏览器暂停并保留进度，转待付款后无需二次复查',
+for(const takeover of [false,true]) test(takeover?'浏览器在自动加购中直接接管':'浏览器暂停并保留进度，转待付款后无需二次复查',
  {skip:!process.env.EDI_FIXTURE,timeout:35000},async t=>{
  const {spawn}=require('node:child_process');
  const {once}=require('node:events');
@@ -102,7 +102,7 @@ test('浏览器暂停并保留进度，转待付款后无需二次复查',
   "                    if cancellation.current().requested: break",
   "                    time.sleep(.05)",
   "        result=self.process(case.plan,observe)",
-  "        assert result[0]=='paused' and self.phone.counts=={case.winner.sku:1}",
+  `        assert result[0]=='${takeover?'taken_over':'paused'}' and self.phone.counts=={case.winner.sku:1}`,
   "        return result",
   "    finally: case.doCleanups()",
   "w.Pipeline.run=offline",
@@ -121,15 +121,21 @@ test('浏览器暂停并保留进度，转待付款后无需二次复查',
   await page.locator('#start').click();
   await page.locator('#message').filter({hasText:'已加 1/'}).waitFor({timeout:12000});
   page.once('dialog',d=>d.accept());
-  await page.getByRole('button',{name:'暂停并保留进度'}).click();
-  await page.getByRole('button',{name:'恢复本单加购'}).waitFor();
-  await page.reload();
-  await page.setViewportSize({width:375,height:812});
-  const review=page.getByRole('button',{name:'转待付款'});
-  await review.waitFor();
-  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
-  page.once('dialog',d=>d.accept());
-  await review.click();
+  await page.getByRole('button',{name:takeover?'停止自动采购并接管':'暂停并保留进度'}).click();
+  if(takeover){
+   await page.getByRole('heading',{name:'已转人工采购 · 等待付款'}).waitFor();
+   await page.getByRole('table',{name:'原始采购需求'}).waitFor();
+   await page.setViewportSize({width:375,height:812});
+  }else{
+   await page.getByRole('button',{name:'恢复本单加购'}).waitFor();
+   await page.reload();
+   await page.setViewportSize({width:375,height:812});
+   const review=page.getByRole('button',{name:'转待付款'});
+   await review.waitFor();
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+   page.once('dialog',d=>d.accept());
+   await review.click();
+  }
   const pay=page.getByRole('button',{name:'已付款 · 一键回填商龙'});
   await page.getByRole('button',{name:'我已付款，仅核对'}).waitFor();
   assert.equal(await page.getByRole('button',{name:'人工接管购物车'}).count(),0);

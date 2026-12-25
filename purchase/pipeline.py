@@ -364,7 +364,22 @@ class Pipeline:
             self.history.update(batch,waiting,None,"本次扫描已停止，未执行","skipped")
         if focused:
             self.workflow.invalidate()
-            if cancellation.current().preserve:
+            control = cancellation.current()
+            if control.takeover:
+                source = checkpoint.order_source(order)
+                try:
+                    engine = checkpoint.bound_engine(self.db, source, self.purchase_engine)
+                    checkpoint.bind_task(self.db, source, store, order, lines, engine,
+                                         snapshots.signature(store, lines))
+                    snapshots.publish_demand(self.db, source, store, order, lines, takeover=True)
+                except (Review, ValueError) as exc:
+                    note = f"已停止自动采购，转人工待核对：{exc}"
+                    self.history.update(batch, order, None, note, "review")
+                    return "paused", f"{order} · {note}"
+                note = "已转人工采购。请先核对快驴购物车，付款后点「已付款 · 一键回填商龙」"
+                self.history.update(batch, order, 5, note, "awaiting_confirmation")
+                return "taken_over", f"{order} · {note}"
+            if control.preserve:
                 if snapshots.building_order(self.db, store["app"]) == order:
                     note = "已暂停，保留加购进度。可恢复本单加购或转待付款"
                 elif snapshots.pending_order(self.db, store["app"]) == order:

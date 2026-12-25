@@ -251,7 +251,7 @@ class Home:
         if not isinstance(data,dict):
             raise ValueError("参数格式有误")
         if action in {"status", "records", "stores", "candidates", "purchase-trace", "replay-screen",
-                      "stop-purchase", "pause-purchase"} or (action == "deepseek" and data.get("op") == "test"):
+                      "stop-purchase", "pause-purchase", "takeover-purchase"} or (action == "deepseek" and data.get("op") == "test"):
             return self._dispatch(action, data)
         # 互斥范围包括验票、提交本地事务和入队，不能把超时的点击排队到稍后执行。
         if not self.command_lock.acquire(blocking=False):
@@ -312,8 +312,9 @@ class Home:
                 decide(db, source, data.get("ticket"), op, code, data.get("candidate"),
                        model=model, note=data.get("note", ""), trace=trace)
             action = "status"
-        if action in {"stop-purchase", "pause-purchase"} and self.carts:
-            self.scanner.stop_purchase(data.get("token"), preserve=action == "pause-purchase")
+        if action in {"stop-purchase", "pause-purchase", "takeover-purchase"} and self.carts:
+            self.scanner.stop_purchase(data.get("token"), preserve=action == "pause-purchase",
+                                       takeover=action == "takeover-purchase")
             action = "status"
         if action == "withdraw-purchase" and self.carts:
             with self.scanner.lock:
@@ -477,6 +478,8 @@ class Home:
             return result
         if action == "start":
             return self.scanner.start(expected_auto=data.get("auto_purchase"))
+        if action == "start-manual-purchase" and self.carts:
+            return self.scanner.start(manual=True)
         if action == "delete-record":
             return self.history.delete(data.get("batch"), data.get("id"))
         if action == "records":

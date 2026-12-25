@@ -12,6 +12,7 @@ from purchase.agent.schemas import Phase
 from purchase.device import Review
 from purchase.scanner import Scanner
 from tests import test_direct
+from tests.receipt_fixtures import ReceiptPhone
 
 
 class WorkbenchRecoveryTests(TestCase):
@@ -62,6 +63,107 @@ class WorkbenchRecoveryTests(TestCase):
         self.assertEqual(self.status()["interruptedBuilds"][0]["order"], self.order)
         self.assertFalse(self.home.carts.pending())
         self.pipe.session.ship.assert_not_called()
+
+    def test_takeover_during_add_then_one_click_uses_paid_quantities(self):
+        self.case.line.update(name="大土豆", qty="15")
+        self.case.store["lines"].append(dict(self.case.line, order_id="NEXT", row=3))
+        source = checkpoint.order_source(self.order)
+        control = self.home.scanner.control = cancellation.Control()
+        self.pipe.workflow.batch_enabled = False
+        tap = self.case.phone.tap
+
+        def take_over(point):
+            tap(point)
+            if self.case.phone.counts:
+                with self.home.command_lock:
+                    state = self.home.dispatch("takeover-purchase", {"token": control.token})
+                self.assertTrue(state["takingOver"])
+
+        with patch.object(self.case.phone, "tap", side_effect=take_over), control.scope():
+            result = self.pipe.process(self.case.plan, lambda *_: None)
+        self.assertEqual(result[0], "taken_over", result)
+        self.home.scanner.control = None
+        self.assertEqual(self.case.phone.counts, {self.case.winner.sku: 1})
+        self.assertFalse(checkpoint.task(self.db, checkpoint.order_source("NEXT")))
+        self.assertFalse(self.status()["interruptedBuilds"])
+        entry, = self.status()["manualCarts"]
+        self.assertTrue(entry["demandOnly"] and entry["takeover"])
+        self.assertEqual(entry["demand"], [self.case.line])
+        self.assertFalse(entry["packs"])
+        self.assertFalse(checkpoint.task(self.db, source)["declared"])
+        self.pipe.session.ship.assert_not_called()
+
+        request = {"order": self.order, "ticket": entry["ticket"]}
+        with patch.object(self.home.scanner, "queue_writeback") as queue:
+            self.home.dispatch("one-click-backfill", request)
+            with self.assertRaises(ValueError):
+                self.home.dispatch("one-click-backfill", request)
+        queue.assert_called_once_with(self.order)
+        paid_at = checkpoint.task(self.db, source)["declared"]
+        self.pipe.phone = ReceiptPhone([dict(name="大土豆", spec="5斤", count=2, net="12.50")],
+                                       paid_at, store=entry["store"])
+        with patch("purchase.agent.receipts.address_for", return_value="示例地址"):
+            for _ in range(2):
+                self.assertEqual(self.pipe.paid_job(self.order, lambda *_: None)[0], "done")
+        self.pipe.session.ship.assert_called_once()
+        shipped = self.pipe.session.ship.call_args.args[0]
+        self.assertEqual((shipped["lines"][0]["qty"], shipped["total"]), ("10", "12.5"))
+
+    def test_takeover_after_cart_is_published_rotates_payment_ticket(self):
+        control = self.home.scanner.control = cancellation.Control()
+        old = []
+
+        def take_over(stage, message):
+            if stage == 5 and self.home.carts.pending():
+                old.append(self.home.carts.pending()[0]["ticket"])
+                self.home.dispatch("takeover-purchase", {"token": control.token})
+
+        with control.scope():
+            self.assertEqual(self.pipe.process(self.case.plan, take_over)[0], "taken_over")
+        entry, = self.home.carts.pending()
+        self.assertTrue(entry["demandOnly"] and entry["takeover"])
+        self.assertEqual(len(old), 1)
+        with self.assertRaises(ValueError):
+            self.home.carts.confirm(self.order, old[0], one_click=True)
+
+    def test_takeover_during_agent_preflight_publishes_original_without_using_phone(self):
+        self.case.store["app"] = "演练东店"
+        self.pipe.purchase_engine = "agent"
+        self.pipe.advisor_key = "fixture-key"
+        control = self.home.scanner.control = cancellation.Control()
+        source = checkpoint.order_source(self.order)
+
+        def take_over():
+            self.assertIsNone(checkpoint.task(self.db, source))
+            self.home.dispatch("takeover-purchase", {"token": control.token})
+
+        with patch("purchase.agent.model.Model.test", side_effect=take_over), control.scope():
+            result = self.pipe.process(self.case.plan, lambda *_: None)
+        self.assertEqual(result[0], "taken_over", result)
+        entry, = self.home.carts.pending()
+        self.assertTrue(entry["demandOnly"] and entry["takeover"])
+        self.assertEqual(entry["demand"], [self.case.line])
+        self.assertFalse(self.case.phone.trace)
+
+    def test_manual_shortcut_works_without_agent_key_and_keeps_automatic_setting(self):
+        self.home.dispatch("purchase-engine", {"purchase_engine": "agent"})
+        self.case.store["app"] = "演练东店"
+        scanner = self.home.scanner
+        with patch("purchase.pipeline.fetch_today", return_value="fixture"), \
+             patch("purchase.pipeline.prepare", return_value=self.case.plan), \
+             patch("purchase.pipeline.Pipeline.device", side_effect=AssertionError("不得连接手机")) as device:
+            with self.assertRaisesRegex(ValueError, "API Key"):
+                self.home.dispatch("start", {"auto_purchase": True})
+            started = self.home.dispatch("start-manual-purchase", {})
+            self.assertFalse(started["running_auto_purchase"])
+            with scanner.lock:
+                self.assertTrue(scanner.lock.wait_for(lambda: not scanner.state["running"], timeout=5))
+        device.assert_not_called()
+        state = self.status()
+        self.assertTrue(state["auto_purchase"])
+        self.assertEqual(state["purchase_engine"], "agent")
+        self.assertEqual(state["result"], "awaiting_confirmation")
+        self.assertTrue(state["manualCarts"][0]["demandOnly"])
 
     def test_transfer_goes_directly_to_payment_without_touching_phone(self):
         req = self.interrupted()

@@ -37,11 +37,12 @@ async function launchSession(headless,options={}) {
   const background=!!options.autoLogin || (running && !desktop);
   const config={headless:headless||background, timeout:25000};
   const channel=running?'msedge':'chrome';
+  const bundled=config.headless && process.env.KUAILV_BUNDLED_CHROMIUM==='1';
   let browser;
   try {
-    browser=await chromium().launch({...config, channel});
+    browser=await chromium().launch(bundled?config:{...config, channel});
   } catch(error) {
-    if(!desktop || running)throw error;
+    if(bundled || !desktop || running)throw error;
     browser=await chromium().launch({...config, channel:'msedge'});
   }
   try {

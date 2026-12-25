@@ -1,4 +1,4 @@
-"""只撤销付款前的本地采购。正在执行的设备指令交给原线程收尾。"""
+"""付款前的采购中断与撤销。正在执行的设备指令交给原线程收尾。"""
 
 from contextlib import contextmanager, closing
 from contextvars import ContextVar
@@ -24,16 +24,18 @@ class Control:
         self.order = ""
         self.requested = False
         self.preserve = False
+        self.takeover = False
         self.retry = retry
         self.resume_build = resume_build
 
-    def stop(self, token, *, preserve=False):
+    def stop(self, token, *, preserve=False, takeover=False):
         with self.lock:
             if not token or token != self.token or self.requested:
                 raise ValueError("本次采购已变化，请刷新后核对")
-            if preserve and not self.order:
+            if (preserve or takeover) and not self.order:
                 raise ValueError("没有正在加购的订单，请刷新后核对")
             self.preserve = preserve
+            self.takeover = takeover
             self.requested = True
 
     def focus(self, order):

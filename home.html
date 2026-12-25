@@ -59,6 +59,12 @@ footer{text-align:center;margin:21px 8px}
 [hidden]{display:none!important}
 .hero .controls{gap:26px}
 #start{min-width:160px}
+#startManual{min-width:0;margin-right:auto;padding:0 14px;background:#16493e;color:#daede4;border:1px solid #799990;font-size:16px}
+#startManual:hover{background:#205b4e}
+.hero .controls:has(#startManual:not([hidden])) #daily{flex-basis:100%}
+@media(max-width:1100px){
+ .hero .controls:has(#startManual:not([hidden])) :is(#start,#startManual){flex:1 1 0;width:auto;min-width:0}
+}
 #daily{display:flex;align-items:center;flex:1;justify-content:space-between;gap:12px;flex-wrap:wrap}
 #daily label{font-size:15px;color:#daede4}
 #scanTime{color-scheme:dark;height:48px;background:#16493e;border:1px solid #799990;border-radius:10px;width:134px;padding:0 10px;font-size:18px;font-variant-numeric:tabular-nums}
@@ -276,6 +282,7 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 
 <div class="controls">
 <button type="button" id="start"><svg width="21" height="21" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h3l3 12h11l3-9H6"/><circle cx="10" cy="20" r="1"/><circle cx="18" cy="20" r="1"/></svg><span>立即采购</span></button>
+<button type="button" id="startManual" hidden disabled>本次人工采购</button>
 <div id="daily">
 <button type="button" id="schedule" role="switch" aria-checked="false" disabled>定时扫描</button>
 <label for="scanTime">每天<input id="scanTime" type="time" value="20:00" step="60" required aria-label="每日扫描时间" disabled></label>
@@ -290,6 +297,7 @@ progress{width:100%;height:7px;accent-color:#076552;display:block;margin:12px 0 
 </div>
 <section id="cancelPanel" hidden>
 <div class="row"><strong id="cancelTarget"></strong><div class="ops">
+<button type="button" id="takeoverPurchase" hidden>停止自动采购并接管</button>
 <button type="button" id="pausePurchase" hidden>暂停并保留进度</button>
 <button type="button" id="stopPurchase">撤销本次采购</button></div></div>
 </section>
@@ -424,18 +432,28 @@ let saving=false, scheduled=false, savedTime='20:00', serial=0, shown=0, changin
 if(interactive)$('start').disabled=true;
 function render(s){
  if(interactive&&typeof s.auto_purchase!=='boolean'){
-  for(const id of ['start','schedule','scanTime','autoPurchase'])$(id).disabled=true;
+  for(const id of ['start','startManual','schedule','scanTime','autoPurchase'])$(id).disabled=true;
   $('message').textContent='工作台服务版本过旧，请重启工作台并刷新网页。';
   $('message').className='warn';
   return;
  }
  $('start').disabled=s.running||changingAuto;
+ const automatic=s.auto_purchase===true;
+ const scanAutomatic=s.trigger?(s.running_auto_purchase??automatic):automatic;
  if(interactive){
+  const agent=automatic&&s.purchase_engine==='agent';
   $('cancelPanel').hidden=!s.cancelToken;
   $('stopPurchase').textContent=s.activeOrder?'撤销本次采购':'停止本次扫描';
-  $('cancelTarget').textContent=s.cancelling?'正在停止采购，等待当前操作结束…':
-     s.activeOrder?'正在采购 · '+s.activeOrder:'正在扫描采购需求';
-  $('pausePurchase').hidden=!s.activeOrder;
+  $('cancelTarget').textContent=s.takingOver?'正在转人工采购，等待当前操作结束…':
+     s.cancelling?'正在停止采购，等待当前操作结束…':
+     s.activeOrder&&scanAutomatic?'正在采购 · '+s.activeOrder:'正在扫描采购需求';
+  $('takeoverPurchase').hidden=$('pausePurchase').hidden=!s.activeOrder||!scanAutomatic;
+  $('takeoverPurchase').disabled=!!s.cancelling;
+  $('takeoverPurchase').onclick=async()=>{
+   if(!confirm('接管 '+s.activeOrder+' 并停止本轮后续采购？当前操作可能仍会完成。看到「已转人工采购」后，请先核对快驴购物车，再继续采购。'))return;
+   $('takeoverPurchase').disabled=true;
+   await api('takeover-purchase',{token:s.cancelToken});
+  };
   $('pausePurchase').disabled=!!s.cancelling;
   $('pausePurchase').onclick=async()=>{
    if(!confirm('暂停 '+s.activeOrder+' 和本轮后续任务？已发出的操作可能仍会完成。系统会保留本单进度，下次扫描可继续。'))return;
@@ -450,7 +468,8 @@ function render(s){
    await api('stop-purchase',{token:s.cancelToken});
   };
   for(const button of document.querySelectorAll('.retryPurchase'))button.disabled=s.running;
-  const automatic=s.auto_purchase===true, agent=automatic&&s.purchase_engine==='agent';
+  $('startManual').hidden=!automatic;
+  $('startManual').disabled=s.running||changingAuto;
   $('autoPurchase').hidden=false;
   $('autoPurchase').disabled=s.running||changingAuto;
   $('autoPurchase').setAttribute('aria-checked',String(automatic));
@@ -463,7 +482,8 @@ function render(s){
    button.setAttribute('aria-pressed',String(s.purchase_engine===button.dataset.engine));
   }
   $('engineStatus').hidden=false;
-  $('engineStatus').textContent=automatic?engineNames[s.running?s.running_engine:s.purchase_engine]:'人工采购';
+  $('engineStatus').textContent=s.result==='taken_over'||!scanAutomatic?'人工采购':
+   engineNames[s.trigger?s.running_engine:s.purchase_engine];
   if(shown>promptStamp)syncPrompt(s,agent);
   $('ai').hidden=false;
   renderConfig(s.modelConfig);
@@ -472,7 +492,8 @@ function render(s){
   if(s.running||s.interruptedBuilds)renderBuilds(s.interruptedBuilds||[],automatic);
   if(s.manualCarts)renderCarts(s.manualCarts);
   steps[4].lastChild.textContent='成交对账';
-  $('foot').textContent=(automatic?'保持手机解锁，快驴停在首页、购物车或订单页。':'读取需求时无需连接手机。点击「已付款 · 一键回填商龙」前，请连接并解锁手机，打开快驴。')+'程序按成交记录回填，运费及其他费用单列。';
+  $('foot').textContent=(scanAutomatic&&s.result!=='taken_over'?'保持手机解锁，快驴停在首页、购物车或订单页。':
+   '读取需求时无需连接手机。点击「已付款 · 一键回填商龙」前，请连接并解锁手机，打开快驴。')+'程序按成交记录回填，运费及其他费用单列。';
  }
  pending=s.approval;
  $('bill').hidden=!pending;
@@ -492,7 +513,7 @@ function render(s){
    '正在等待同店前单，如连续 15 分钟没有处理请求，本轮将暂停等待。前单完成后可重新扫描。':
    '已 '+s.idleSeconds+' 秒没有新进度。请核对当前步骤、网络和手机状态，勿重复加购、付款或发货。';
  steps.forEach((el,i)=>{
-  const manual=interactive&&s.auto_purchase===false;
+  const manual=interactive&&!scanAutomatic;
   el.hidden=manual&&(i===2||i===3);
   const done=i+1<s.stage||i+1===s.stage&&['cart','done','empty'].includes(s.result);
   el.className='step'+(i<s.stage?' on':'')+(done&&i+1<s.stage?' past':'');
@@ -519,13 +540,13 @@ async function api(action,data={}){
  try{
   const s=await detailRequest(action,data);
   if(n>shown){shown=n;render(s)}
-  if(['start','purchase-engine','auto-purchase'].includes(action))$('startError').hidden=true;
+  if(['start','start-manual-purchase','purchase-engine','auto-purchase'].includes(action))$('startError').hidden=true;
   return s;
  }catch(e){
   if(action==='status'&&n<shown)return null;
   const msg=(e.message||'连接中断，请刷新网页')+(action==='status'&&!/已重启/.test(e.message)?' 正在自动重连。':'');
   $('message').textContent=msg;$('message').className='warn';
-  if(action==='start'){
+  if(action==='start'||action==='start-manual-purchase'){
    $('startReason').textContent=msg;
    $('modelLink').hidden=!interactive||!(/模型|密钥|API Key/i.test(msg));
    $('startError').hidden=false;
@@ -603,13 +624,20 @@ $('cancel').onclick=()=>decide(false);
 const automaticSelected=()=>$('autoPurchase').getAttribute('aria-checked')==='true';
 $('autoPurchase').onclick=async()=>{
  changingAuto=true;
- $('start').disabled=$('autoPurchase').disabled=true;
+ $('start').disabled=$('startManual').disabled=$('autoPurchase').disabled=true;
  const n=serial+1, state=await api('auto-purchase',{enabled:!automaticSelected()});
  changingAuto=false;
  if(state&&shown===n)render(state);
  else await api('status');
 };
-$('start').onclick=()=>{$('start').disabled=true;api('start',interactive?{auto_purchase:automaticSelected()}:{})};
+$('start').onclick=()=>{
+ $('start').disabled=$('startManual').disabled=true;
+ api('start',interactive?{auto_purchase:automaticSelected()}:{});
+};
+$('startManual').onclick=()=>{
+ $('start').disabled=$('startManual').disabled=true;
+ api('start-manual-purchase');
+};
 async function saveSchedule(enabled){
  const time=$('scanTime');
  if(saving)return;
