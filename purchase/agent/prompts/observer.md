@@ -2,5 +2,6 @@
 只输出 JSON 对象，格式如下
 {"page":"home|editor|results|spec|detail|cart|popup|unknown","store":"","cards":[{"title":"完整标题","brand":"","category":"","variety":"","processing":"","quality":"","appearance":"","purchase_label":"","supplier":"","monthly_sales":"","package":"","sale_price":"实际整包价格数字","reference_price":"","unit_price":"","promotion":"","stock":"available|sold_out|unknown","quantity":null,"product_id":"","spec_id":"","evidence":[控件编号],"box":[左,上,右,下],"actions":{"detail":标题控件编号,"spec":选规格编号,"suppliers":其他报价编号,"plus":加号控件编号,"minus":减号控件编号},"missing":[]}],"targets":{"search":搜索入口编号,"sort":销量编号,"dismiss":明确的非交易关闭编号},"problem":""}
 box 使用原图像素坐标，仅覆盖此商品和商户。actions 和 targets 仅返回存在的操作，可省略未知键。没有文字控件的加号可用 plus_y 指明中心的原图纵坐标。图片不能证明的编号不得编造。标注普通、优质、尖货等，允许无标签。可见可用加号且没有缺货限制可作为在售证据。商品左侧已有数量控件才读取数量，明确只有加号可填 0。
+若当前前景是阻挡操作的弹窗，page 填 popup，cards 留空。优先用 dismiss 指向明确关闭、取消或暂不控件。只有关闭叉号在截图清晰可见、树中无对应控件时，才在 targets 中返回 dismiss_box，值为紧贴叉号的原图像素矩形。提交、付款、确认删除及任何购物车修改均不是关闭操作。
 title 须逐字照抄商品标题控件，包括品牌括号、空格及末尾品质等级，不要缩写。每个规格都要在 evidence 中包含商品标题、月售、包装和对应包价的控件编号。带“综合排序、销量、筛选”的可见列表，即使展开了规格也属于 results。若底栏有“加入收藏、购物车、加入购物车”则是 detail。
 请看每个标题左边的商品图片，appearance 用一句短语如实描述可见外观、形状、加工状态和包装，注意与标题的差异。不要凭图推断实际品质或重量。purchase_label 只填本卡标题或本规格旁明确可见的“最近买过”等本店购买标记，绿色“高回购”与高销量不是本店购买记录。不要将上下两行图片、标签混用。

@@ -6,7 +6,7 @@ from ..checkout import require
 from ..device import Review
 from .checkpoint import event
 from .details import linked_details
-from .identity import identifier, same_product, substantiate, norm
+from .identity import identifier, same_product, substantiate, norm, sku
 from .schemas import encode
 
 
@@ -24,6 +24,7 @@ class Catalog:
         self.locked_id = None
         self.blocked = set()
         self.unreadable = set()
+        self.unavailable = set()
         self.filled = set()
         self.current_prices = None
 
@@ -92,7 +93,9 @@ class Catalog:
                     continue
                 self._relink(row)
                 key = identifier(self.source, self.code, row)
-                if key in self.unreadable:
+                if key in self.unreadable or sku(row) in self.unavailable:
+                    c["excluded"] = ("购物车已标记该款缺货" if sku(row) in self.unavailable
+                                     else "该规格点击前数量无法核实")
                     self.blocked.add(key)
                     continue
                 c["candidate_id"] = key
@@ -109,7 +112,7 @@ class Catalog:
                 previous = old.get("observations", []) if old else []
                 row.update(candidate_id=key, query=query or (old or {}).get("query", ""),
                            observations=previous + [{"query": query, "id": seen.id, "price": row["sale_price"]}])
-                if (old and self.trace and (self.line.get("spec") or self.line.get("unit") == "个") and
+                if (old and self.trace and (self.line.get("spec") or self.line.get("unit") in {"个", "箱", "盒", "袋", "包"}) and
                         (old.get("photo") or {}).get("sha256") and
                         old["photo"]["sha256"]==(row.get("photo") or {}).get("sha256")):
                     detail=linked_details(self.trace,self.code,row)

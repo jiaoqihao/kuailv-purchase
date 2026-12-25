@@ -213,11 +213,14 @@ def substantiate(seen, card):
         label=seen.title_badges[k]
     crop = image.crop((0, max(0, title.bounds[1]), int(frame.width * .28),
                        min(frame.height, title.bounds[1]+int(frame.width*.28)))).resize((16, 16))
+    descriptions = [n.text for n in nodes[title_index:idx] if n.text and
+                    re.search(r"包装|加工|独立|真空|袋装|盒装|散装|桶装|瓶装|切块|去皮|整切", n.text)]
     return dict(card, title=clean(title.text), supplier=supplier, package=clean(spec.text),
                 observed_package=card["package"], sale_price=number(price),
                 observation_id=seen.id, screenshot=seen.digest, product_image=sha256(crop.tobytes()).hexdigest(),
                 spec_index=idx, price_index=nodes.index(price_node), title_index=title_index, plus=list(point),
                 photo=describe(seen,title),purchase_label=label,stock_evidence=limit,
+                descriptions=list(dict.fromkeys(descriptions)),
                 piece_labels=pack_labels(frame,title_index,idx))
 
 

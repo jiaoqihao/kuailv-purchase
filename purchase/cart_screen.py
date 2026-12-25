@@ -31,6 +31,9 @@ class CartRow:
 class CartView:
     store: str
     rows: tuple[CartRow, ...] = ()
+    unavailable: tuple[CartRow, ...] = ()
+    gifts: tuple[str, ...] = ()
+    displayed_total: Decimal | None = None
 
     @property
     def quantities(self) -> dict[str, int]:
@@ -61,12 +64,13 @@ _MINUS = {"-", "−", "减", "减少"}
 _PLUS = {"+", "加", "增加"}
 
 
-def _without_cart_gifts(nodes):
-    """仅过滤购物车同一行的「已获赠品 | 品名 规格 xN」，不改动原屏控件或成交记录。"""
+def _cart_gifts(nodes):
+    """同一行独立的「已获赠品 | 品名 规格 xN」才作为礼品证据。"""
     if not any("已获赠品" in n.text for n in nodes):
-        return nodes
+        return set(), ()
     labels = [clean(n.text) for n in nodes]
     skip = set()
+    gifts = []
     for i, label in enumerate(labels):
         if label != "已获赠品":
             continue
@@ -83,6 +87,7 @@ def _without_cart_gifts(nodes):
             if not re.fullmatch(r".*[一-龥].*[×xX]\s*[1-9]\d{0,4}", text):
                 continue
             skip.update(range(i, j + 1))
+            gifts.append(" ".join(labels[i+1:j+1]))
             if labels[j+1:j+2] == ["\ue008"]:
                 skip.add(j + 1)
             # 同一活动的提示栏可能紧邻赠品，不能把它当成下一件商品的品名。
@@ -92,7 +97,12 @@ def _without_cart_gifts(nodes):
                     and all(n.kind == "TextView" for n in nodes[end-3:i])):
                 skip.update(range(end - 3, i))
             break
-    return tuple(n for k, n in enumerate(nodes) if k not in skip)
+    return skip, tuple(gifts)
+
+
+def _without_cart_gifts(nodes):
+    skip, _ = _cart_gifts(nodes)
+    return tuple(n for k, n in enumerate(nodes) if k not in skip) if skip else nodes
 
 
 def is_cart(frame: Frame) -> bool:
@@ -108,7 +118,7 @@ def is_cart(frame: Frame) -> bool:
     )
 
 
-def _body(frame: Frame) -> tuple[Node, ...]:
+def _body(frame: Frame, *, include_gifts=False) -> tuple[Node, ...]:
     """移除固定的门店栏及底部工具栏，保留商品区的阅读顺序。"""
     nodes = frame.nodes
     start = next(
@@ -131,7 +141,8 @@ def _body(frame: Frame) -> tuple[Node, ...]:
         ),
         len(nodes),
     )
-    return _without_cart_gifts(nodes[start:end])
+    body = nodes[start:end]
+    return body if include_gifts else _without_cart_gifts(body)
 
 
 def _join_pages(previous: tuple[Node, ...], current: tuple[Node, ...]) -> tuple[Node, ...]:

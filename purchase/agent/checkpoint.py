@@ -1,6 +1,6 @@
 """在原账本旁增加任务表。所有写入使用调用方连接，可与点击意图一起提交。"""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import sqlite3
 
@@ -231,8 +231,8 @@ def item_state(db, source, code):
     return dict(json.loads(row[1]), phase=row[0])
 
 
-def save_item(db, source, code, phase, **fields):
-    with db:
+def save_item(db, source, code, phase, *, commit=True, **fields):
+    with db if commit else nullcontext():
         data = item_state(db, source, code)
         data.pop("phase")
         data.update(fields)

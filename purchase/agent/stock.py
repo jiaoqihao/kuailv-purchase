@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 from fractions import Fraction
+from collections import defaultdict
 import json
 
 from ..checkout import require
@@ -30,6 +31,94 @@ def recorded_limit(db, source, card):
 
 def closed(order,code):
     return item_state(order.db,order.source,code).get("portions",[])
+
+
+def retire_unavailable(order, view):
+    """释放平台已标记失效且属于本单的增量，保留其他所有核实份数。"""
+    db, source = order.db, order.source
+    if not view.unavailable or db.execute("SELECT 1 FROM agent_writes WHERE source=? AND status IN ('intent','unknown')",
+                                          (source,)).fetchone():
+        return ()
+    missing = order.current.quantities.keys() - view.quantities.keys()
+    if not missing:
+        return ()
+    owners = defaultdict(list)
+    baseline = {row.sku for row in order.baseline}
+    for code, key in order.keys.items():
+        state = order.ledger.get(key)
+        if state and not state.pending:
+            for product in (missing & state.confirmed.keys()) - baseline:
+                if state.confirmed[product] == order.current.quantities[product]:
+                    owners[product].append(code)
+
+    def matches(card, invalid):
+        return (norm(card["title"]) == norm(invalid.name) and norm(card["package"]) == norm(invalid.spec)
+                and (not invalid.supplier or not card["supplier"] or
+                     norm(card["supplier"]) == norm(invalid.supplier)))
+
+    lost = defaultdict(set)
+    for invalid in view.unavailable:
+        if invalid in order.current.unavailable:
+            continue
+        hits = [(code, product) for product, codes in owners.items() for code in codes
+                if product in order.all_cards[code] and matches(order.all_cards[code][product], invalid)]
+        if len(hits) == 1 and not any(
+                norm(row.name) == norm(invalid.name) and norm(row.spec) == norm(invalid.spec) and
+                (not invalid.supplier or not row.supplier or norm(row.supplier) == norm(invalid.supplier))
+                for row in order.baseline):
+            code, product = hits[0]
+            lost[code].add(product)
+    retired = set().union(*lost.values())
+    if not retired or {k: v for k, v in order.current.quantities.items() if k not in retired} != view.quantities:
+        return ()
+
+    with db:
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        t = task(db, source)
+        require(not t["takeover"] and not t["declared"] and not db.execute(
+            "SELECT 1 FROM purchase_runs WHERE source=?", (source,)).fetchone(), "本单已交给人工处理")
+        for code, products in lost.items():
+            key = order.keys[code]
+            state = order.ledger.get(key)
+            item = item_state(db, source, code)
+            require(state and not state.pending and not (item.get("designated") or item.get("replacement")),
+                    "自动补购前无法核实本单的选品记录")
+            retained = {k: n for k, n in state.confirmed.items() if k not in products}
+            selected = item.get("selected") or {}
+            portions = []
+            for product, count in retained.items():
+                card = order.all_cards[code][product]
+                choice = next((p for p in item.get("portions", ()) if p["sku"] == product), selected)
+                require(choice.get("candidate_id") == card["candidate_id"], "缺少保留商品的已核实报价")
+                portions.append(dict(choice, sku=product, count=count,
+                                     actual=number(decimal(Fraction(choice["size"]) * count)),
+                                     total=number(Decimal(choice["pack_price"]) * count)))
+            for product in products:
+                before = db.execute("""SELECT COALESCE(SUM(after_qty-before_qty),0) FROM agent_writes
+                    WHERE source=? AND code=? AND sku=? AND status='confirmed'""", (source, code, product)).fetchone()[0]
+                require(before == state.confirmed[product], "失效商品的本单加购证据不完整")
+                db.execute("""UPDATE agent_writes SET status='unavailable'
+                    WHERE source=? AND code=? AND sku=? AND status='confirmed'""", (source, code, product))
+                db.execute("DELETE FROM cart_evidence WHERE source=? AND sku=?", (key, product))
+            if retained:
+                changed = db.execute("""UPDATE cart_progress SET target=?, confirmed=?, revision=revision+1
+                    WHERE source=? AND revision=? AND pending=''""",
+                    (json.dumps(retained), json.dumps(retained), key, state.revision)).rowcount
+            else:
+                changed = db.execute("DELETE FROM cart_progress WHERE source=? AND revision=? AND pending=''",
+                                     (key, state.revision)).rowcount
+            require(changed == 1, "购物车进度已变化")
+            removed = set(item.get("unavailable", ())) | products
+            save_item(db, source, code, Phase.SEARCH, commit=False, confirmed=retained, selected=None, done=False,
+                      portions=portions, unavailable=sorted(removed), message="快驴已标记缺货，按原单重新选购")
+            event(db, source, "交接前发现缺货", dict(retired=sorted(products), retained=retained), code)
+        order.snapshot(view)
+    order.cards.clear()
+    order.all_cards.clear()
+    order._restore()
+    order.current = view
+    return tuple(lost)
 
 
 def verify_partial(order, code, *, issue=None, seen=None):

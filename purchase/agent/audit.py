@@ -184,10 +184,17 @@ def audit(agent, store, lines, cart, view, differences, *, independent=True):
                 review["status"] = "数量偏差"
         review.update(original=line, selected=selected, observation_id=card.get("observation_id"),
                       accepted=review["status"] in AUTO, verified=entry["verified"], manual=False)
-    return dict(signature=signature(store, lines), packs=packs,
+    note = "加购记录供参考，回填以快驴已付款记录为准。"
+    displayed = getattr(view, "displayed_total", None)
+    gifts = getattr(view, "gifts", ())
+    if displayed is not None:
+        note += f" 快驴整车显示合计 ¥{number(displayed)}。"
+    if gifts:
+        note += " 已获赠品（单列）：" + "、".join(gifts) + "。"
+    return dict(signature=signature(store, lines), packs=packs, gifts=list(gifts),
                 doc=dict(order=lines[0]["order_id"], day=lines[0]["order_date"][:10], paid=False,
                          basis="cart", total=number(total), lines=[]),
-                reviewNote="加购记录供参考，回填以快驴已付款记录为准。",
+                reviewNote=note,
                 differences=differences, reviews=reviews, original=lines)
 
 

@@ -8,6 +8,7 @@ from hashlib import sha256
 import re
 
 from ..android import PACKAGE
+from ..cards import locate_cards, title_index
 from ..checkout import require
 from ..device import Frame, Review
 from ..mobile import active_layer, failed_search, _is_home, _search_inputs
@@ -93,6 +94,10 @@ def parse_visual(value, frame):
     for k in ("search", "sort", "dismiss"):
         if k in targets and (idx := _ref(targets[k], frame)) is not None:
             result["targets"][k] = idx
+    if result["page"] == "popup" and targets.get("dismiss_box"):
+        box = bounds(targets["dismiss_box"], frame)
+        if box[2] - box[0] <= frame.width * .18 and box[3] - box[1] <= frame.height * .1:
+            result["dismiss_box"] = box
     for index, raw in enumerate(cards):
         require(isinstance(raw, dict), "商品卡片无效")
         card = {"index": index}
@@ -127,6 +132,57 @@ def parse_visual(value, frame):
     return result
 
 
+def local_results(frame):
+    """先从当前商品卡的原文提取报价，保留折叠和缺货的卡位。"""
+    nodes = frame.nodes
+    labels = tuple(n.text for n in nodes)
+    if not {"综合排序", "销量"} <= set(labels):
+        return []
+    cards, seen = [], set()
+    for location in locate_cards(labels):
+        card = location.card
+        title, spec, end = location.title_index, location.spec_index, location.end_index
+        evidence = list(range(title, max(spec, end) + 1))
+        sales = next((labels[i] for i in evidence if labels[i].startswith("月售")), "")
+        hit = next((i for i in evidence if labels[i] in {"选规格", "更多规格", "全部规格"}), None)
+        if hit is None and labels[spec] in {"选规格", "更多规格", "全部规格"}:
+            hit = spec
+        low = max(0, nodes[title].bounds[1])
+        high = min(frame.height, max(nodes[i].bounds[3] for i in evidence))
+        if low >= high:
+            continue
+        cards.append(dict(title=location.name, supplier=location.supplier, package=card.spec if hit != spec else "",
+                          sale_price=str(card.price) if card.price is not None else "",
+                          stock="sold_out" if card.reason == "商品缺货" else "available" if card.price else "unknown",
+                          monthly_sales=sales, quality=card.quality, evidence=evidence,
+                          box=[0, low, frame.width, high], actions={"detail": title} |
+                          ({"spec": hit} if hit is not None else {})))
+        seen.add(title)
+    for i, label in enumerate(labels):
+        if not re.fullmatch(r"月售\s*\d+(?:\.\d+)?[万千]?\+?", label):
+            continue
+        title = title_index(labels, i)
+        if title < 0 or title in seen or nodes[title].center[1] >= nodes[i].center[1]:
+            continue
+        low, high = max(0, nodes[title].bounds[1]), min(frame.height, nodes[i].bounds[3])
+        if low >= high:
+            continue
+        following = labels[i+1:i+4]
+        cards.append(dict(title=labels[title], monthly_sales=label,
+                          stock="sold_out" if set(following) & {"缺货", "已售罄", "无货", "售罄", "已下架"} else "unknown",
+                          evidence=[title, i], box=[0, low, frame.width, high], actions={"detail": title}))
+        seen.add(title)
+    return sorted(cards, key=lambda c: c["actions"]["detail"])[:40]
+
+
+def dimmed_dialog(image):
+    """暗色遮罩和明亮内容区同时出现时，交给视觉观察核实弹窗。"""
+    sample = image.convert("L").resize((9, 15))
+    corners = [sample.getpixel(p) for p in ((0, 2), (8, 2), (0, 12), (8, 12))]
+    return max(corners) < 170 and sum(sample.getpixel((x, y)) > 215
+                                    for x in range(2, 7) for y in range(4, 11)) >= 18
+
+
 @dataclass
 class Observation:
     id: str
@@ -146,7 +202,8 @@ class Observer:
         self.cache = {}
         self.current = None
 
-    def read(self, code, *, previous=None, goal=None, known=(), region=None, force=False, local_navigation=False):
+    def read(self, code, *, previous=None, goal=None, known=(), region=None, force=False, local_navigation=False,
+             fast=False):
         self.current = None
         for attempt in range(3):
             raw, image = capture(self.device)
@@ -174,7 +231,7 @@ class Observer:
             require((r - x) * (b - y) <= frame.width * frame.height * .8, "请缩小检查范围")
             pictures.append(image.crop(region).resize(((r - x) * 2, (b - y) * 2)))
             info["zoom_region"] = region
-        local_page = ""
+        local_page, local_cards = "", []
         if local_navigation and not force and region is None and not failed_search(frame):
             if any(n.focused for n in _search_inputs(frame)):
                 local_page = "editor"
@@ -182,11 +239,20 @@ class Observer:
                 local_page = "home"
             elif is_cart(frame) and "综合排序" not in frame.page.texts:
                 local_page = "cart"
+            elif fast and (local_cards := local_results(frame)):
+                local_page = "results"
+        if fast and local_navigation and not force and region is None:
+            if any(n.text in {"关闭弹窗", "我知道了", "暂不更新", "关闭广告", "跳过"} or
+                   re.search(r"(?i)(?:dialog|popup|modal).*close|close.*(?:dialog|popup|modal)",
+                             n.resource_id) for n in frame.nodes):
+                local_page, local_cards = "popup", []
+            elif local_page and dimmed_dialog(image):
+                local_page, local_cards = "", []
         key = sha256(encode([digest, info["nodes"], region, local_page]).encode()).hexdigest()
         if local_page:
-            view, ocr = parse_visual({"page": local_page, "cards": []}, frame), []
+            view, ocr = parse_visual({"page": local_page, "cards": local_cards}, frame), []
         elif force or key not in self.cache:
-            if not frame.nodes or region is not None:
+            if not frame.nodes or region is not None or force:
                 try:
                     info["ocr"] = region_text(image, region or (0, 0, frame.width, frame.height))
                 except Review:

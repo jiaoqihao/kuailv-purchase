@@ -11,6 +11,7 @@ from .cart import OrderCart, ItemCart, incomplete_cart, rows_data
 from .catalog import Catalog
 from .checkpoint import task, event, item_state, save_item, transition
 from .harness import Harness
+from .fast_buy import FastBuyer
 from .intent import refresh_queries, requirement, understand
 from .model import Model
 from .memory import experience, lookup_many
@@ -21,7 +22,7 @@ from .photos import comparison
 from .recovery import Budget, WriteUncertain
 from .schemas import Phase
 from .trace import Trace
-from .stock import combined, remaining
+from .stock import combined, remaining, retire_unavailable
 
 
 class FinalCartIssue(Review):
@@ -64,6 +65,10 @@ class AgentPipeline:
         budget = Budget(config)
         self.model.begin(code)
         prior = item_state(self.db, self.source, code)
+        state = cart.ledger.get(cart.keys[code])
+        if not (prior.get("designated") or prior.get("replacement") or
+                state and not state.done and not cart.needs_more(code)):
+            return self._fast_line(cart, nav, row, original, budget)
         memory = self.memories.get(code, [])
         save_item(self.db, self.source, code, Phase.INTENT)
         intent = prior.get("intent") or understand(self.model, original, memory)
@@ -80,6 +85,27 @@ class AgentPipeline:
                 goal = dict(original, qty=rest["qty"], original_qty=row["qty"], acquired=prior["portions"])
                 self.report(3, f"{row['name']} · 库存分批，已核实部分保留，只补 {rest['qty']}{row['unit']}")
             result = self._portion(cart, nav, rest, shared, prior, goal, intent, budget, memory)
+            if not result.get("replan"):
+                return combined(cart, code)
+
+    def _fast_line(self, cart, nav, row, original, budget):
+        from ..plan import search_words
+        from .intent import QUERY
+        code = row["item_code"]
+        base = search_words(original["name"], original["unit"])
+        intent = refresh_queries({"queries": [base] if QUERY.fullmatch(base) else []}, original)
+        require(intent["queries"], "未找到可用的商品搜索词")
+        save_item(self.db, self.source, code, Phase.SEARCH, intent=intent, message="")
+        while True:
+            rest = remaining(cart, code)
+            nav.last_query = nav.typed = ""
+            observer = Observer(nav.device, nav.store, self.model, self.trace)
+            catalog = Catalog(self.db, self.source, rest)
+            catalog.unavailable = set(item_state(self.db, self.source, code).get("unavailable", ()))
+            item = ItemCart(cart, catalog, self.report)
+            harness = Harness(observer, nav, budget, dict(original, qty=rest["qty"]), [], catalog=catalog, cart=item)
+            harness.fast = harness.batch_enabled = True
+            result = FastBuyer(self.model, harness).run(intent["queries"])
             if not result.get("replan"):
                 return combined(cart, code)
 
@@ -119,6 +145,7 @@ class AgentPipeline:
                 intent = dict(intent, prior_problem=prior["message"][:180])
         harness = Harness(observer, nav, budget, original, memory, catalog=catalog, cart=item)
         harness.batch_enabled = True
+        harness.fast = bool(resume and prior["selected"].get("fast"))
         loop = DecisionLoop(self.model, harness, intent, shared)
         result = loop.run()
         require(item.done or item.replan, result.get("review", "待人工核对"))
@@ -164,7 +191,7 @@ class AgentPipeline:
                     if isinstance(exc, WriteUncertain) or any(term in str(exc) for term in
                             ("门店变化", "门店不明", "门店与", "设备已变更", "前台应用", "门店地址", "USB")):
                         break
-                    if not retrying and code not in cart.cards and any(term in str(exc) for term in
+                    if not retrying and code not in cart.cards and not str(exc).startswith("销量候选") and any(term in str(exc) for term in
                             ("报价", "没有进展", "未找到", "缺货", "待人工核对", "时间预算", "决策轮数")):
                         steps.append((index, row, True))
                 finally:
@@ -193,12 +220,38 @@ class AgentPipeline:
             if self.db.execute("SELECT 1 FROM agent_writes WHERE source=? AND status IN ('unknown','intent')",
                                (self.source,)).fetchone():
                 actual = cart.recover(actual)
+            repairs = {}
+            while actual.unavailable:
+                lost = retire_unavailable(cart, actual)
+                if not lost:
+                    break
+                for code in lost:
+                    row = cart.lines[code]
+                    repairs[code] = repairs.get(code, 0) + 1
+                    if repairs[code] > 2:
+                        save_item(self.db, self.source, code, Phase.PAUSE,
+                                  message="替代商品再次缺货，交接时请核对缺口")
+                        continue
+                    self.report(3, f"{row['name']} · 交接前发现缺货，正在补购")
+                    try:
+                        shared["selected"][code] = self._line(cart, nav, row, shared, retrying=True)
+                    except WriteUncertain:
+                        raise
+                    except Review as exc:
+                        save_item(self.db, self.source, code, Phase.PAUSE, message=str(exc))
+                        self.report(3, f"{row['name']} · {exc}")
+                with self.db:
+                    transition(self.db, self.source, Phase.AUDIT)
+                actual = read_final_cart(cart)
             differences = cart.differences(actual)
             with self.db:
                 event(self.db, self.source, "完整购物车", {"rows": rows_data(actual), "differences": differences})
             return cart, actual, differences
 
     def purchase(self, plan, store, lines):
-        from .audit import review_and_publish
-        result = self.shop(plan, store, lines, read_back=False)
+        from .audit import publish_cart_review, review_and_publish
+        try:
+            result = self.shop(plan, store, lines)
+        except FinalCartIssue as exc:
+            return publish_cart_review(self.db, self.source, store, lines, str(exc))
         return review_and_publish(self, store, lines, *result)

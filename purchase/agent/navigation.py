@@ -13,13 +13,16 @@ from ..packing import clean
 from ..stores import store_check
 from .intent import query
 from .identity import observed_title_index
-from .observation import safe_frame
+from .observation import capture, safe_frame
 
 UNSAFE = re.compile(r"支付|付款|结算|下单|购买|收货|退款|售后|退货|删除|清空|加购|发货|确认|加入|[+＋]")
 SPEC = {"选规格", "规格", "更多规格", "全部规格", "展开规格", "选择规格", "收起", "收起规格"}
 SUPPLIERS = {"其他供应商", "其他报价", "更多报价", "更多商家", "其他商家"}
 SORT = {"综合排序", "销量", "销量优先", "按销量", "价格"}
-DISMISS = {"关闭", "我知道了", "暂不", "稍后再说", "暂不更新"}
+DISMISS = {"关闭", "关闭弹窗", "关闭广告", "我知道了", "知道了", "取消", "暂不", "暂不领取",
+           "稍后再说", "暂不更新", "不用了", "跳过", "×", "✕", "✖"}
+CLOSE_ID = re.compile(r"(?:dialog|popup|modal).*close|close.*(?:dialog|popup|modal)", re.I)
+SALES = {"销量", "销量优先", "按销量", "按销量排序", "销量从高到低", "销量排行", "销量排序"}
 
 
 class StaleNavigation(Review):
@@ -161,6 +164,11 @@ class Navigator:
         f = seen.frame
         page = seen.view["page"]
         buttons = []
+        targets = seen.view.get("targets", {})
+
+        def target(name):
+            index = targets.get(name)
+            return f.nodes[index] if type(index) is int and 0 <= index < len(f.nodes) else None
 
         def node_button(node, kind, label=None):
             if not node.enabled or not f.contains(node.center) or UNSAFE.search(node.text):
@@ -177,9 +185,21 @@ class Navigator:
             if self.last_query and clean(field.text)==clean(self.last_query) and self.search_reloads < 2:
                 node_button(reload_button,"reload")
         elif page == "popup":
-            for n in f.nodes:
-                if n.text in DISMISS:
+            hint = target("dismiss")
+            for index, n in enumerate(f.nodes):
+                anonymous_icon = (n is hint and n.clickable and len(n.text) <= 1
+                                  and (not n.text or "\ue000" <= n.text <= "\uf8ff")
+                                  and n.bounds[2]-n.bounds[0] <= f.width*.18
+                                  and n.bounds[3]-n.bounds[1] <= f.height*.10)
+                if n.text in DISMISS or CLOSE_ID.search(n.resource_id) or anonymous_icon:
                     node_button(n, "popup")
+            if hint:
+                hinted = [b for b in buttons if b.node is hint]
+                if hinted:
+                    buttons = hinted
+            if not buttons and (box := seen.view.get("dismiss_box")):
+                x, y, r, b = box
+                buttons.append(Button("visual_dismiss", "关闭弹窗", ((x+r)//2, (y+b)//2), box))
         elif is_cart(f):
             if not _front_cart(f):
                 for n in f.nodes:
@@ -200,18 +220,32 @@ class Navigator:
                         node_button(n, "submit", f"搜索「{self.typed}」")
                 if not buttons and hasattr(self.device, "submit_search"):
                     buttons.append(Button("keyboard", "键盘搜索", fields[0].center))
-        elif _is_home(f):
-            for n in _home_search_controls(f):
+        elif _is_home(f) or page == "home":
+            home_controls = _home_search_controls(f)
+            hint = target("search")
+            if not home_controls and hint and hint.center[1] < .25*f.height and (
+                    hint.kind == "EditText" or re.search(r"搜索|搜商品|search", hint.text + hint.resource_id, re.I)):
+                home_controls = [hint]
+            for n in home_controls:
                 node_button(n, "focus", "搜索商品")
         elif page in {"results", "spec"} and "综合排序" in f.page.texts:
             field = _header(f)
+            hint = target("search")
+            if not field and hint and hint.kind == "EditText" and hint.center[1] < .13*f.height:
+                field = hint
             if field:
                 node_button(field, "focus", "搜索框 · " + field.text)
             titles = {i for c in seen.view["cards"] if (i := observed_title_index(seen, c)) in c["evidence"]}
+            expansions = {i for c in seen.view["cards"] for k in ("spec", "suppliers")
+                          if (i := c.get("actions", {}).get(k)) is not None and i in c["evidence"]}
+            sort_anchor = next((n for n in f.nodes if n.text == "综合排序"), None)
             for index, n in enumerate(f.nodes):
-                if n.text in SORT and n.center[1] < .55*f.height:
+                if (n.text in SORT | SALES and sort_anchor and n.center[1] < .55*f.height and
+                        abs(n.center[1] - sort_anchor.center[1]) < .035*f.height):
                     node_button(n, "sort")
-                elif n.text in SPEC | SUPPLIERS and .10*f.height < n.center[1] < .92*f.height:
+                elif ((n.text in SPEC | SUPPLIERS or index in expansions and
+                        re.search(r"规格|包装|商家|供应商|报价", n.text)) and
+                        .10*f.height < n.center[1] < .92*f.height):
                     owner = _owner(seen, index)
                     node_button(n, "expand", n.text + (" · " + owner if owner else ""))
                 elif (index in titles and .15*f.height < n.center[1] < .88*f.height
@@ -241,6 +275,16 @@ class Navigator:
         return ops
 
     def navigate(self, seen, tool, args, button=None):
+        if tool == "点击按钮" and button and button.kind == "visual_dismiss":
+            raw, image = capture(self.device)
+            frame = self.guard(raw)
+            if frame.nodes != seen.frame.nodes or image.crop(button.node).tobytes() != seen.image.crop(button.node).tobytes():
+                raise StaleNavigation("弹窗已变化，请重新识别关闭按钮")
+            require(not any(UNSAFE.search(n.text) and n.bounds[0] <= button.point[0] <= n.bounds[2]
+                            and n.bounds[1] <= button.point[1] <= n.bounds[3] for n in frame.nodes),
+                    "关闭目标与交易控件重叠")
+            self.device.tap(button.point)
+            return "已尝试关闭弹窗，请核实前景"
         if tool=="输入文字" and seen.view["page"]=="editor":
             # 键盘弹出期间图标会移动，文字只发送到同一已聚焦的快驴搜索框。
             frame=self.guard(self.device.capture())

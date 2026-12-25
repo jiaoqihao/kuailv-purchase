@@ -104,18 +104,24 @@ class Harness:
         self.seen_specs = set()
         self.anchor=None
         self.recovery = NavigationRecovery()
+        self.fast = False
+        self.inspect = False
 
     def _verify_results(self,seen):
         term=self.nav.last_query
         previous=self.anchor
         self.anchor=None
+        if self.fast and seen.view["page"] in {"popup", "detail"}:
+            self.anchor = previous
+            return False
         if not term or seen.view["page"] not in {"results","spec"} or "综合排序" not in seen.frame.page.texts:
             return False
         anchors=search_anchors(seen)
         ok=result_matches(seen.frame,term)
         if (not ok and previous and previous[0]==term and self.previous and
-                (self.previous["tool"] in {"滑动","等待"} or
-                 self.previous.get("button","").startswith(("选规格","全部规格","展开规格","更多规格","收起","＋"))) and
+                (self.previous["tool"] in {"滑动","等待"} or self.fast and self.previous["tool"] == "返回" or
+                 self.previous.get("button","").startswith(("选规格","全部规格","展开规格","更多规格","收起","＋",
+                                                           "关闭", "我知道了", "暂不", "取消"))) and
                 not any(n.text=="\ue005" or n.kind=="EditText" for n in seen.frame.nodes
                         if n.center[1]<.1*seen.frame.height) and
                 any(n.text=="\ue051" and n.center[1]<.14*seen.frame.height for n in seen.frame.nodes)):
@@ -138,9 +144,11 @@ class Harness:
                     and not self.catalog.filled and not self.requirement.get("acquired"))
 
     def observe(self):
+        extra = {"fast": True, "force": self.inspect} if self.fast else {}
         seen = self.observer.read(self.code, previous=self.previous, goal=self.requirement,
                                   known=self.catalog.short() if self.catalog else (),
-                                  local_navigation=bool(self.cart and self._free_browsing()))
+                                  local_navigation=bool(self.cart and (self.fast or self._free_browsing())), **extra)
+        self.inspect = False
         self.nav.guard(seen.frame)
         self.search_verified = self._verify_results(seen)
         if self.catalog:
@@ -151,9 +159,13 @@ class Harness:
                 self.catalog.collect(seen, self.nav.last_query)
                 self.seen_specs.update(n.text for n in seen.frame.nodes if n.text in
                                        {"选规格", "全部规格", "更多规格", "选择规格", "展开规格"})
-                from .pricing import explore
-                self.comparison = explore(self.catalog,self.verified_queries,self.seen_specs,
-                                          self.opened_specs,self.budget.config.searches)
+                if self.fast:
+                    from .pricing import fast_compare
+                    self.comparison = fast_compare(self.catalog)
+                else:
+                    from .pricing import explore
+                    self.comparison = explore(self.catalog,self.verified_queries,self.seen_specs,
+                                              self.opened_specs,self.budget.config.searches)
         allowed = {q["candidate_id"] for group in ("quotes", "estimate_options")
                    for q in self.comparison.get(group, []) if not q.get("blocked")}
         if getattr(self.catalog, "locked_id", None):

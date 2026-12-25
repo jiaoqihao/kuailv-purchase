@@ -38,10 +38,10 @@ class CartContinuityTests(TestCase):
         self.assertEqual(read.call_count, len(reads))
         return result
 
-    def test_selection_goes_to_payment_without_a_second_cart_read_or_review(self):
+    def test_selection_reads_live_cart_before_payment_without_model_review(self):
         p = self.p
         before = dict(p.phone.counts)
-        data = self.run_order(self.view)
+        data = self.run_order(self.view, self.view)
         self.assertNotIn("cartUnverified", data["differences"])
         self.assertEqual(data["packs"][0]["count"], 2)
         self.assertEqual(data["doc"]["total"], "6.5")

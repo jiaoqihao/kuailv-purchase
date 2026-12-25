@@ -8,7 +8,7 @@ from fractions import Fraction
 import json
 import re
 
-from ..cart_screen import (CartRow, CartView, _body, _END, _EMPTY, _TOTAL, _quantity,
+from ..cart_screen import (CartRow, CartView, _body, _cart_gifts, _END, _EMPTY, _TOTAL, _quantity, _SPEC,
                            _join_pages, _pack_price, _without_cart_gifts, is_cart)
 from ..checkout import require
 from ..device import Review
@@ -23,7 +23,7 @@ from .identity import MEASURE, matches_row, norm, same_product, sku, substantiat
 from .observation import Observation, capture
 from .recovery import WriteUncertain
 from .schemas import Phase, encode
-from .stock import closed, verify_partial, stock_limit
+from .stock import closed, retire_unavailable, verify_partial, stock_limit
 
 
 def rows_data(view):
@@ -88,6 +88,55 @@ def incomplete_cart(exc):
                                 "购物车商品重名", "空车标记与商品冲突"))
 
 
+_UNAVAILABLE = {"失效", "已失效", "售罄", "已售罄", "缺货", "已下架", "停售", "无货"}
+
+
+def split_unavailable(nodes):
+    """读出明确失效的完整品名、规格，部分可见的行不用于补购。"""
+    labels = [clean(n.text) for n in nodes]
+    rows, ignored = [], set()
+    section = next((i for i, text in enumerate(labels)
+                    if re.fullmatch(r"失效商品(?:\(\d+\))?", text)), len(labels))
+    require(not any(_quantity(labels, i, nodes[i].kind) is not None for i in range(section, len(labels))),
+            "购物车失效区与正常商品数量重叠，无法核实")
+    for i, spec in enumerate(labels):
+        if not i or not _SPEC.fullmatch(spec):
+            continue
+        name = labels[i-1]
+        if not re.search(r"[一-龥]", name) or name in _UNAVAILABLE or name.startswith(("¥", "规格", "供应商")):
+            continue
+        end = i + 1
+        while end < len(labels) and end <= i + 3 and (labels[end] in _UNAVAILABLE or
+                re.fullmatch(r"(?:[¥￥]|包价)\d+(?:\.\d{1,2})?(?:/\w+)?", labels[end])):
+            end += 1
+        if i <= section and not any(label in _UNAVAILABLE for label in labels[i+1:end]):
+            continue
+        if end < len(labels) and _quantity(labels, end, nodes[end].kind) is not None:
+            continue
+        vendor = next((label.partition(":")[2] for label in labels[max(section, i-4):i-1]
+                       if label.startswith(("供应商:", "商家:"))), "")
+        rows.append(CartRow(name, vendor, spec, 0))
+        ignored.update(range(i-1, end))
+    if section < len(labels):
+        ignored.update(range(section, len(labels)))
+    return tuple(n for i, n in enumerate(nodes) if i not in ignored), tuple(rows)
+
+
+def cart_displayed_total(frame):
+    nodes = frame.nodes
+    values = set()
+    for index, n in enumerate(nodes):
+        label = clean(n.text)
+        if not label.startswith("合计") or n.center[1] <= frame.height * .75:
+            continue
+        fields = [label, *(clean(v.text) for v in nodes[index+1:index+4]
+                           if abs(n.center[1]-v.center[1]) < frame.height*.025 and v.center[0]>n.center[0])]
+        match = re.match(r"合计:?\s*[¥￥]\s*(\d+(?:\.\d{1,2})?)", "".join(fields))
+        if match:
+            values.add(Decimal(match[1]))
+    return values.pop() if len(values) == 1 else None
+
+
 def read_cart(shop, *, switch=False):
     try:
         return _read_cart(shop, switch=switch)
@@ -121,6 +170,9 @@ def _read_cart(shop, *, switch=False):
                 shop.device.settle()
         raise Review("购物车地址不能核对")
 
+    def active_rows(f):
+        return split_unavailable(_body(f))[0]
+
     def content(f):
         # XML 可能含底部悬浮栏下面被截断的半个控件。只比较窗口可见区。
         return [(n.text,n.kind) for n in _body(f) if n.center[1] < f.height*.90]
@@ -137,27 +189,42 @@ def _read_cart(shop, *, switch=False):
             first = fresh
         else:
             raise Review("购物车顶部未确认")
-    nodes = _body(first)
+    unavailable = {}
+    gifts = {}
+
+    def observe_cart(f):
+        body = _body(f, include_gifts=True)
+        _, observed_gifts = _cart_gifts(body)
+        _, invalid = split_unavailable(_without_cart_gifts(body))
+        unavailable.update((row.sku, row) for row in invalid)
+        gifts.update(dict.fromkeys(observed_gifts))
+
+    observe_cart(first)
+    nodes = active_rows(first)
     page = first
     turns = 0
     total = {int(match[1]) for node in first.nodes if (match := _TOTAL.fullmatch(clean(node.text)))}
     while not any(n.text in _END | _EMPTY for n in page.nodes):
         require(turns < 50, "购物车末尾未确认")
         updated = move(True)
+        observe_cart(updated)
         if _body(page) == _body(updated):
             # 有些版本只列购物车总件数。已读商品须与独立总数一致，静止本身不能作结束证据。
-            rows = cart_rows(nodes) if len(total) == 1 else []
-            require(rows and total == {sum(row.count for row in rows)}, "购物车底部缺少结束标记，请展开核对")
+            rows = cart_rows(nodes) if len(total) == 1 and nodes else []
+            require((rows or unavailable) and total == {sum(row.count for row in rows)},
+                    "购物车底部缺少结束标记，请展开核对")
             break
         # 部分 Android 帧会泄漏视口外商品的残缺单价及份数。仅裁切被遮挡的尾端，
         # 下一屏仍须通过原来的唯一完整商品重叠校验。
-        body = _body(page)
+        body = active_rows(page)
         clip = 0
         for n in reversed(body):
             if n.center[1] < .92*page.height:
                 break
             clip += 1
-        nodes = _join_pages(nodes[:-clip] if clip else nodes, _body(updated))
+        next_nodes = active_rows(updated)
+        if next_nodes and next_nodes != body:
+            nodes = _join_pages(nodes[:-clip] if clip else nodes, next_nodes)
         page = updated
         turns += 1
     if turns:
@@ -167,10 +234,15 @@ def _read_cart(shop, *, switch=False):
                 break
         else:
             raise Review("恢复购物车顶部后商品已变化")
-    rows = cart_rows(nodes)
+    labels = [clean(n.text) for n in nodes]
+    only_unavailable = unavailable and not any(_SPEC.fullmatch(labels[i]) or
+                                               _quantity(labels, i, n.kind) is not None
+                                               for i, n in enumerate(nodes))
+    rows = [] if only_unavailable else cart_rows(nodes)
     require(len({r.sku for r in rows}) == len(rows), "购物车商品重名，请核实商户")
     require(not total or total == {sum(row.count for row in rows)}, "购物车件数合计不一致")
-    return CartView(shop.store, tuple(rows))
+    return CartView(shop.store, tuple(rows), tuple(unavailable.values()), tuple(gifts),
+                    cart_displayed_total(first))
 
 
 class OrderCart:
@@ -222,6 +294,7 @@ class OrderCart:
                 self.db.execute("INSERT INTO agent_carts VALUES(?,?,?,?)", (self.source, data, data, stamp()))
                 event(self.db, self.source, "原有购物车", rows_data(view))
         else:
+            retire_unavailable(self, self.normalize(view))
             self.recover(view)
             for code in self.lines:
                 verify_partial(self, code)
@@ -244,7 +317,7 @@ class OrderCart:
                 require(not matches, "多个品项可能对应同一购物车商品")
                 normalized.append(r)
         require(len({r.sku for r in normalized}) == len(normalized), "购物车存在重复行")
-        return CartView(view.store, tuple(normalized))
+        return CartView(view.store, tuple(normalized), view.unavailable, view.gifts, view.displayed_total)
 
     def read(self):
         return self.normalize(read_cart(self.shop))
@@ -299,6 +372,7 @@ class OrderCart:
                 "existing": [asdict(r) for r in self.baseline],
                 "missing": [k for k in expected if k not in actual],
                 "changed": [k for k in expected if k in actual and expected[k] != actual[k]],
+                "unavailable": [dict(name=r.name, supplier=r.supplier, spec=r.spec) for r in view.unavailable],
                 "prices": [asdict(r) for r in view.rows for old in self.current.rows
                            if r.sku == old.sku and old.price != r.price]}
 
@@ -339,6 +413,16 @@ def locate_current(nav, seen, card, *, strict):
     verified = current_offer(current, card, after_click=not strict)
     require(same_product(card, verified) and verified["sale_price"] == card["sale_price"], "商品或整包价已变化")
     point = tuple(verified["plus"])
+    if strict:
+        # 无障碍树有时保留被无文本弹窗遮住的按钮，点击前同时复核该位置的图像。
+        from PIL import ImageChops
+        x, y = point
+        half = max(8, int(frame.width * .026))
+        region = (max(0, x-half), max(0, y-half), min(frame.width, x+half), min(frame.height, y+half))
+        before = seen.image.crop(region).convert("RGB")
+        after = image.crop(region).convert("RGB")
+        changed = ImageChops.difference(before, after).convert("L").histogram()
+        require(sum(changed[32:]) <= before.width * before.height * .12, "加号被遮挡或图像变化，请重新观察")
     require(not any(n.text in {"去结算", "确认送达", "确认", "关闭", "去购买"} and
             n.bounds[0] <= point[0] <= n.bounds[2] and n.bounds[1] <= point[1] <= n.bounds[3]
             for n in frame.nodes), "加号被遮挡")
@@ -440,6 +524,9 @@ class ItemCart:
                             clean(row.name) == clean(card["title"]) and clean(row.spec) == clean(card["package"])
                             for row in c.current.rows), "购物车已经有同款，保留原数量，暂停写操作")
         require(count == c.current.quantities.get(product.sku, 0), "点击前数量与本单记录不符")
+        require(not any(norm(r.name) == norm(card["title"]) and norm(r.spec) == norm(card["package"]) and
+                        (not r.supplier or norm(r.supplier) == norm(card["supplier"]))
+                        for r in c.current.unavailable), "购物车已标记该款缺货")
         require(choice["pack_price"] == card["sale_price"], "选品后出现价格变化，请重新比价")
 
         def intent():

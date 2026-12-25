@@ -2,6 +2,7 @@
 
 from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
+from math import ceil
 import re
 
 from ..checkout import require
@@ -54,35 +55,49 @@ def _planned_size(line, card, pack, store, previous, estimate):
     return *supplied(pack, line, 1, planning=True), False, False
 
 
-def quote(line, card, *, store=None, memory=(), estimate=None):
+def quote(line, card, *, store=None, memory=(), estimate=None, fast=False):
     require(card.get("stock") == "available", "商品未在售")
     store = store or {}
-    issue = title_issue(line, card["title"], store) or piece_weight_issue(
+    issue = ("" if fast else title_issue(line, card["title"], store)) or piece_weight_issue(
         line, card["title"], card["package"], card.get("piece_labels") or ())
     require(not issue, issue)
     pack = parse_package(card["package"])
     pack, title_warning = title_unit_weight(pack, card.get("title"))
-    if fixed_rice(line, store):
+    if not fast and fixed_rice(line, store):
         require(single_weight(pack) and pack.convert("kg") == 25, "指定款大米只采购每袋25kg")
     previous = repeat_match(memory, card)
     price = Decimal(card["sale_price"])
     require(price.is_finite() and price > 0 and price.as_tuple().exponent >= -2, "无效包价")
-    size, warning, estimated, carton = _planned_size(line, card, pack, store, previous, estimate)
+    if fast:
+        carton_size_result = carton_size(pack, line, store, card["title"])
+        stated_pieces = (piece_count(pack, card["title"], card.get("piece_labels") or ())
+                         if line["unit"] == "个" else None)
+        size, warning = carton_size_result or stated_pieces or supplied(pack, line, 1)
+        estimated, carton = False, bool(carton_size_result)
+    else:
+        size, warning, estimated, carton = _planned_size(line, card, pack, store, previous, estimate)
     require(estimate is None or estimated and warning.startswith("模型估算"), "不得用模型估算覆盖已核实的包装")
     pieces = check_pieces(line,card["title"],card["package"],card.get("piece_labels") or ())
     require(not pieces.conflict,pieces.conflict)
+    if fast:
+        require(not pieces.warning, pieces.warning)
     warning = " ".join(text for text in (warning,title_warning,pieces.warning) if text)
     if line["unit"] in CONTAINERS and not carton:
         specific = {Fraction(n)*WEIGHTS[u] for n, u in MEASURE.findall(
             (line.get("spec") or line.get("name", "")).lower().replace(" ", "")) if u in WEIGHTS}
-        if len(specific) == 1 and WEIGHTS.keys() & pack.amounts.keys():
+        if len(specific) == 1 and (fast or WEIGHTS.keys() & pack.amounts.keys()):
             requested = next(iter(specific))
             actual_size = pack.convert("g")/size
-            require(requested * 4/5 <= actual_size <= requested * 6/5,
-                    "每包装净含量与原单指定规格相差超过20%，请确认替代关系")
+            if fast:
+                require(requested == actual_size, "每包装净含量与原单指定规格不符")
+            else:
+                require(requested * 4/5 <= actual_size <= requested * 6/5,
+                        "每包装净含量与原单指定规格相差超过20%，请确认替代关系")
     demand = Fraction(line["qty"])
     require(demand > 0 and size > 0, "无效数量")
-    count = nearest(demand, size)
+    count = ceil(demand / size) if fast else nearest(demand, size)
+    if fast and line["unit"] not in WEIGHTS:
+        require(size * count == demand, "整包数量与原单计数规格不符")
     require(count <= 9999, "销售份数超出范围")
     promotion = card.get("promotion", "")
     target_count=count
@@ -115,6 +130,9 @@ def quote(line, card, *, store=None, memory=(), estimate=None):
                 target_count=target_count, stock_limit=limit, shortage=count<target_count)
     if estimated:
         result["estimated"] = True
+    if fast:
+        result["fast"] = True
+        return result
     preferred = preferred_product(memory)
     if (preferred and not estimated and same_title(preferred["product"], card["title"])
             and _same_package(preferred["spec"], card["package"])):
@@ -242,6 +260,22 @@ def compare(catalog):
     with catalog.db:
         event(catalog.db, catalog.source, "比价", result, catalog.code)
     return result
+
+
+def fast_compare(catalog):
+    quotes, failures = [], {}
+    current = catalog.current_prices
+    for key, card in catalog.cards.items():
+        if key in catalog.blocked or current is not None and key not in current:
+            continue
+        try:
+            offer = quote(catalog.line, card, store=catalog.store, fast=True)
+        except (Review, ValueError) as exc:
+            failures[key] = str(exc)
+        else:
+            quotes.append(dict(offer, blocked="", difference_to_lowest=None))
+    catalog.quotes, catalog.quoted = quotes, True
+    return {"quotes": quotes, "excluded": failures}
 
 
 def explore(catalog,queries,seen_specs,opened_specs,max_queries):
