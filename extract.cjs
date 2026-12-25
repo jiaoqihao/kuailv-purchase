@@ -60,7 +60,8 @@ function parseGrid({headers,rows,total,current},day,number,want='未处理'){
   check((total===0)===(rows.length===0)&&rows.length<=total,'订单行数与分页信息不符');
   const ids=rows.map(({values})=>{
     const [id,date,state]=fields.map(i=>values[i]||'');
-    check(id && iso(date)===day && state===want,'网页出现缺少单号、日期或状态不符的订单，已停止');
+    check(id && iso(date)===day && state && (want==='全部'||state===want),
+      '网页出现缺少单号、日期或状态不符的订单，已停止');
     return id;
   });
   check(ids.length===new Set(ids).size,'同一页出现重复订单号，已停止');

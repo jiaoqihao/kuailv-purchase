@@ -17,6 +17,8 @@ $cli = Join-Path $skill 'scripts\runtime\KuailvSkill.exe'
 
 `doctor` 查看 ADB、USB 授权、快驴前台及商龙配置状态。`self-test` 在隔离环境中运行模拟导出、虚拟购物车、模拟付款与商龙回填。演练无需接手机。账号密码应在本机终端输入，显示隐藏。更换账号时用 `login --replace`。
 
+更新时完整解压新版，运行新版的 `安装技能.cmd`。安装器先验证新程序可启动，再切换版本，可回退的旧版本保存在 Codex 配置目录的 `skill-backups`。已配置的商龙账号、门店映射和未完订单从本机运行数据继续使用。
+
 ## 数据位置和换机
 
 本机运行数据位于 `%LOCALAPPDATA%\KuailvHelper`。商龙凭据由当前 Windows 用户的 DPAPI 加密。门店映射在 `private\stores.json`，完整地址对照可在 `private\addresses.json` 配置，采用原工作台格式。安装包只携带程序、依赖和说明。门店资料、截图、账号和订单状态均由目的电脑本地使用。

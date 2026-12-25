@@ -31,7 +31,7 @@ def attach(host,order,day,app=""):
     if existing:
         require(not app or norm(app)==norm(existing["store"]),"已登记订单的门店不能更换")
         return existing
-    store,lines=imported_order(import_day(host,day),order)
+    store,lines=imported_order(import_day(host,day,state="全部"),order)
     require(not store["app"] or not app or norm(store["app"])==norm(app),"指定门店与已确认绑定不同")
     store=dict(store,app=store["app"] or app)
     require(store["app"],"请匹配快驴里的现有门店全名")
@@ -124,18 +124,33 @@ class DirectReceiptReader(ReceiptReader):
         return list(receipts.values())
 
 
-def receipt_data(host,order,*,since="",refresh=False):
+def receipt_data(host,order,*,since="",refresh=False,current=False):
     db=host.db;source=order_source(order);t=task(db,source)
     require(t,"先登记商龙原单")
     require(t["phase"] not in {Phase.WRITING,Phase.UNKNOWN,Phase.DONE},"本单已进入发货流程，请查状态")
-    ticket=store_ticket(db,source)
     existing=load_receipts(db,source)
-    if existing and not refresh:
+    if existing and not (refresh or current):
         return [x for x,_ in existing]
     reader=DirectReceiptReader(host.device(),Trace(host.root,db,source))
-    receipts=reader.paid_orders(t,since=since)
+    if current:
+        require(is_detail(reader._read()),"请打开本次已付订单详情；有拆单时从全部订单读取")
+        receipt=reader.detail()
+        require(not since or time_value(receipt["placed"])>=time_value(since),"打开的成交订单早于本次购买时间")
+        receipts=[receipt]
+    else:
+        receipts=reader.paid_orders(t,since=since)
     require(any(x["state"]=="paid" and not x["issues"] and norm(x["store"])==norm(t["store"]) for x in receipts),
             "读取到的记录未通过已付状态、实付金额或门店核对")
+    pinned=db.execute("SELECT address FROM usb_orders WHERE source=?",(source,)).fetchone()
+    if pinned and pinned[0]:
+        require(all(norm(x["address"]).endswith(norm(pinned[0])) for x in receipts),
+                "成交的收货地址与本单核实过的购物车地址不同")
+    if not db.execute("SELECT 1 FROM manual_carts WHERE source=? AND confirmed IS NULL",(source,)).fetchone():
+        # The user may have paid from a partially filled or manually edited cart.
+        # Keep the original demand and all existing click records, and hand off only after paid evidence.
+        snapshots.publish_demand(db,source,t["original"]["store"],order,t["original"]["lines"],takeover=True)
+        t=task(db,source)
+    ticket=store_ticket(db,source)
     if not t["declared"]:
         declare(db,order,ticket)
     elif t["phase"]!=Phase.READING:
@@ -145,7 +160,29 @@ def receipt_data(host,order,*,since="",refresh=False):
     return [r | {"match":selectable(db,t,saved,r)} for r in receipts]
 
 
-def finish_reconciliation(host,order,refs=(),edits=None):
+def receipt_map(preview,mapping):
+    require(isinstance(mapping,dict),"成交行映射须为 JSON 对象")
+    rows={row["key"]:row for row in preview["actual"]}
+    require(set(mapping)<=set(rows),"成交行映射有不属于本单的记录")
+    edits={}
+    for key, target in mapping.items():
+        row=rows[key]
+        item=row["item"]
+        if item.get("gift") or target is None:
+            require(not item.get("gift") or target is None,"赠品只能排除")
+            require(not row["needsAllocation"],"有订单级优惠时请用 --edits 核对逐行净额")
+            edits[key]={"exclude":True,"allocations":[]}
+            continue
+        part={"code":target} if isinstance(target,str) else target
+        require(isinstance(part,dict) and set(part)<={"code","equivalent","piecesPerPack"} and part.get("code"),
+                "映射须填品项编码、包装确认或每袋个数")
+        require(not row["needsAllocation"] and row["net"] is not None,
+                "有订单级优惠时请用 --edits 核对逐行净额")
+        edits[key]={"exclude":False,"allocations":[part | {"count":str(item["count"]),"amount":row["net"]}]}
+    return edits
+
+
+def finish_reconciliation(host,order,refs=(),edits=None,*,mapping=None):
     db=host.db;source=order_source(order);t=task(db,source)
     require(t and t["declared"],"先读取快驴已付款详情")
     new=t["phase"]==Phase.SELECT
@@ -158,6 +195,9 @@ def finish_reconciliation(host,order,refs=(),edits=None):
         rec.select_preview(db,order,store_ticket(db,source),list(refs),model_ready=False)
     version=rec.latest(db,source)
     require(version,"缺少对账版本")
+    if mapping is not None:
+        require(edits is None,"只能使用 --map 或 --edits 之一")
+        edits=receipt_map(version["data"],mapping)
     if edits is not None:
         required=set(version["data"]["edits"])
         require(isinstance(edits,dict) and set(edits)<=required,"对账文件有不属于本单的成交行")
@@ -181,10 +221,10 @@ def receipt_size(item,line,equivalent,*,store=None,pieces=None):
             pack=parse_package(item["spec"])
             if quantity:=pack.amounts.get(label[2]):
                 return quantity/int(label[1]),"按已付规格的内装件数和原单箱规换算"
-    if equivalent and line["unit"] in {"包","袋"} and not line.get("spec"):
+    if equivalent and line["unit"] in {"包","袋","盒"} and not line.get("spec"):
         pack=parse_package(item["spec"])
-        if pack.outer=="盒" and pack.pieces==1 and pack.convert("盒")==1:
-            return Fraction(1),"核对为单一零售包装，按原单每包计量"
+        if pack.outer in {"包","袋","盒"} and pack.pieces==1 and pack.convert(pack.outer)==1:
+            return Fraction(1),f"核对为单一零售包装，按原单每{line['unit']}计量"
     if equivalent and line["unit"] in {"盒","袋","包","瓶"}:
         spec=re.match(rf"^(\d+(?:\.\d+)?(?:g|kg|克|斤))/{line['unit']}(?:[,，]|$)",norm(line.get("spec")))
         if spec and re.search(r"\d+(?:\.\d+)?(?:g|kg|克|斤)",norm(item["spec"])):

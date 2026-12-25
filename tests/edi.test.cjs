@@ -32,6 +32,12 @@ test('可解析日期和时间，保留零金额行，拒绝错日、错状态�
   assert.throws(()=>read([row('0001',day,'已确认')]));
   assert.throws(()=>read([row('0001'),row('0001')]));
 });
+test('全状态只读导出覆盖待发货，仍要求日期、单号和可读状态',()=>{
+  const read=rows=>parseGrid({headers,rows,total:rows.length,current:1},day,1,'全部');
+  assert.deepEqual(read([row('0001'),row('0002',day,'待发货'),row('0003',day,'已发货')]).ids,['0001','0002','0003']);
+  assert.throws(()=>read([row('0002',day,'')]));
+  assert.throws(()=>read([row('0002','2026-12-14','待发货')]));
+});
 const fixture=`<!doctype html><meta charset="utf-8">
 <input class="el-input__inner" placeholder="请选择" value="未处理">
 <input class="el-input__inner" placeholder="请选择" value="订货日期">

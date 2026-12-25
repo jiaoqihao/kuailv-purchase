@@ -180,6 +180,17 @@ def active_layer(frame: Frame) -> Frame:
     """弹层下方的首页和搜索结果可能仍在 XML 中，不能点击这些背景控件。"""
     nodes = frame.nodes
     labels = [n.text for n in nodes]
+    pickers=[i for i,n in enumerate(nodes) if clean(n.text) in {"选择收货地址","切换门店","选择配送地址"}
+             and n.center[1]<.15*frame.height]
+    if len(pickers)==1:
+        index=pickers[0]
+        end=next((i for i in range(index+1,len(nodes)) if labels[i] in
+                  {"管理","去结算","综合排序","\ue058"} or
+                  labels[i]=="首页" and nodes[i].center[1]<.18*frame.height),len(nodes))
+        if any(n.text in {"\ue01c","\ue01e"} for n in nodes[index+1:end]):
+            start=index-1 if index and labels[index-1]=="\ue005" else index
+            visible=nodes[start:end]
+            return replace(frame,page=replace(frame.page,nodes=visible,texts=tuple(n.text for n in visible)))
     if failed_search(frame):
         stop = next((i for i,n in enumerate(nodes) if n.text=="首页" and n.center[1]<.18*frame.height),
                     len(nodes))

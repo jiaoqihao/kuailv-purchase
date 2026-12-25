@@ -24,7 +24,7 @@ from purchase.orders import load_orders
 from purchase.pipeline import Pipeline, today
 from purchase.plan import private_dir
 
-from portable_skill import cart, settle
+from portable_skill import buy, cart, settle
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -143,16 +143,22 @@ def arguments():
         item=subs.add_parser(name);item.add_argument("order");return item
     for name in ("start","attach-paid"):
         p=order_cmd(name);p.add_argument("--day",default=today());p.add_argument("--store",default="")
+    batch=order_cmd("buy");batch.add_argument("--day",default=today());batch.add_argument("--store",default="")
+    batch.add_argument("--item",action="append",default=[])
+    batch.add_argument("--use-existing",action="store_true")
     quote=order_cmd("quote");quote.add_argument("item");quote.add_argument("--term",default="")
     quote.add_argument("--category",default="");quote.add_argument("--title",default="")
     quote.add_argument("--screenshots",action="store_true")
+    quote.add_argument("--quick",action="store_true")
     add=order_cmd("add");add.add_argument("item");add.add_argument("--plan",type=Path)
     recover=order_cmd("cart");recover.add_argument("--resolve-noop",action="store_true")
     order_cmd("finish")
     receipts=order_cmd("receipts");receipts.add_argument("--since",default="")
     receipts.add_argument("--refresh",action="store_true")
+    receipts.add_argument("--current",action="store_true")
     compare=order_cmd("reconcile");compare.add_argument("--ref",action="append",default=[])
     compare.add_argument("--edits",type=Path)
+    compare.add_argument("--map",type=Path)
     dispatch=order_cmd("ship");dispatch.add_argument("--digest",required=True)
     restore=order_cmd("resume-draft");restore.add_argument("--digest",required=True)
     status=order_cmd("status");status.add_argument("--remote",action="store_true")
@@ -187,7 +193,7 @@ def execute(a,root,adb):
         if name=="attach-paid":
             return cart.result(settle.attach(host,a.order,a.day,a.store))
         if name=="reconcile":
-            return settle.finish_reconciliation(host,a.order,a.ref,file_json(a.edits))
+            return settle.finish_reconciliation(host,a.order,a.ref,file_json(a.edits),mapping=file_json(a.map))
         if name=="ship":
             return {"result":settle.ship(host,a.order,a.digest,report)}
         if name=="resume-draft":
@@ -204,11 +210,13 @@ def execute(a,root,adb):
                         "nodes":[(n.text,n.bounds) for n in frame.nodes if n.text],"screenshot":str(a.screenshot or "")}
             if name=="start":
                 return cart.start(host,a.order,a.day,a.store)
+            if name=="buy":
+                return buy.buy(host,a.order,a.day,a.store,items=a.item,use_existing=a.use_existing,report=report)
             if name=="receipts":
-                return settle.receipt_data(host,a.order,since=a.since,refresh=a.refresh)
+                return settle.receipt_data(host,a.order,since=a.since,refresh=a.refresh,current=a.current)
             session=cart.OrderSession(host,a.order)
             if name=="quote":
-                return session.quote(a.item,a.term,a.category,a.title,folder if a.screenshots else None)
+                return session.quote(a.item,a.term,a.category,a.title,folder if a.screenshots else None,quick=a.quick)
             if name=="add":
                 return session.add(a.item,file_json(a.plan))
             if name=="cart":

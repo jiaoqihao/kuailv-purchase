@@ -91,7 +91,7 @@ def sources(stage):
     root=stage/"scripts"/"source"
     ignore=shutil.ignore_patterns("__pycache__","*.pyc")
     shutil.copytree(ROOT/"purchase",root/"purchase",ignore=ignore)
-    for filename in ("__init__.py","entry.py","phone.py","cart.py","settle.py"):
+    for filename in ("__init__.py","entry.py","phone.py","cart.py","buy.py","settle.py"):
         copy(ROOT/"portable_skill"/filename,root/"portable_skill"/filename)
     for filename in ("requirements.txt","package.json",*NODE_ASSETS):
         copy(ROOT/filename,root/filename)
