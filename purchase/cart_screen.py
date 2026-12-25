@@ -65,14 +65,15 @@ _PLUS = {"+", "加", "增加"}
 
 
 def _cart_gifts(nodes):
-    """同一行独立的「已获赠品 | 品名 规格 xN」才作为礼品证据。"""
-    if not any("已获赠品" in n.text for n in nodes):
+    """过滤同一行的赠品与凑单预告，只有已获赠品进入交接。"""
+    gift_labels = {"已获赠品", "凑单可赠"}
+    if not any(n.text.strip() in gift_labels for n in nodes):
         return set(), ()
     labels = [clean(n.text) for n in nodes]
     skip = set()
     gifts = []
     for i, label in enumerate(labels):
-        if label != "已获赠品":
+        if label not in gift_labels:
             continue
         # 真机把 x1 单独放在商品说明右边。只取同一行的静态文字，
         # 不跨到下一件付费商品，不把数量框、价格或促销门槛当作赠品证据。
@@ -87,13 +88,15 @@ def _cart_gifts(nodes):
             if not re.fullmatch(r".*[一-龥].*[×xX]\s*[1-9]\d{0,4}", text):
                 continue
             skip.update(range(i, j + 1))
-            gifts.append(" ".join(labels[i+1:j+1]))
+            if label == "已获赠品":
+                gifts.append(" ".join(labels[i+1:j+1]))
             if labels[j+1:j+2] == ["\ue008"]:
                 skip.add(j + 1)
             # 同一活动的提示栏可能紧邻赠品，不能把它当成下一件商品的品名。
             end = i - 1 if i and labels[i - 1] == "\ue008" else i
             if (end >= 3 and labels[end-3] == "满赠" and labels[end-1] == "去凑单"
-                    and "已获得以下赠品" in labels[end-2]
+                    and ("已获得以下赠品" in labels[end-2] or
+                         label == "凑单可赠" and "可获得以下赠品" in labels[end-2])
                     and all(n.kind == "TextView" for n in nodes[end-3:i])):
                 skip.update(range(end - 3, i))
             break

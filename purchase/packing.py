@@ -57,9 +57,22 @@ class Product:
 
     def size_for(self, line) -> Fraction | None:
         unit = line["unit"]
+        if line.get("fill_missing") and isinstance(self.size, Fraction) and self.unit == unit:
+            return self.size
         size = self.size_in(unit)
         if size is not None or not line.get("best_effort"):
             return size
+        if line.get("fill_missing"):
+            from .agent.packaging import parse_package, supplied, title_unit_weight
+            from .agent.unit_bridge import carton_size, piece_count
+            from .device import Review
+            try:
+                pack, _ = title_unit_weight(parse_package(self.spec), self.name)
+                carton = carton_size(pack, line, {}, self.name)
+                pieces = piece_count(pack, self.name, self.piece_labels) if unit == "个" else None
+                return (carton or pieces or supplied(pack, line, 1, planning=True))[0]
+            except Review:
+                pass
         # 规格写“10袋”、标题明确“200g/袋”时，先核对单袋净重再换算整包。
         if self.unit in {"袋", "包"} and unit in {"斤", "市斤", "kg", "千克", "公斤", "g", "克", "公克"}:
             title = clean(self.name).casefold().replace(" ", "")
@@ -240,6 +253,8 @@ def _best(quantity: Fraction, products: list[tuple[Product, Fraction]], round_up
 
 def matches_quality(line: dict, quality: str) -> bool:
     expected = CATEGORIES.get(line.get("category"))
+    if line.get("usb_no_grade") and line.get("best_effort") and not expected:
+        return True
     return bool(expected and (line.get("best_effort") or quality == expected or (not quality and line.get("allow_ungraded") is True)))
 
 
@@ -418,7 +433,8 @@ def exact_name(line: dict, title: str) -> bool:
 
 
 def automatic_choice(line: dict, options: list[Bundle]) -> tuple[str | None, str]:
-    if line.get("category") not in CATEGORIES:
+    category = line.get("category")
+    if category not in CATEGORIES and not (line.get("usb_no_grade") and line.get("best_effort")):
         return None, "用餐类别缺失或冲突，请先确认客用餐、员工餐或尖货"
     if not options:
         return None, "未找到可核验的同品种、同等级整包商品，请核对品名、规格及单位"
@@ -439,7 +455,7 @@ def automatic_choice(line: dict, options: list[Bundle]) -> tuple[str | None, str
     pieces=check_pieces(line,p.name,p.spec,p.piece_labels)
     if pieces.warning:
         note += " · "+pieces.warning
-    return chosen.signature, f"{line['category']} · {p.quality or '未标等级'} · 月售 {p.sales} · 前五中按订货单位比价" + note
+    return chosen.signature, f"{category or '原单未分级'} · {p.quality or '未标等级'} · 月售 {p.sales} · 前五中按订货单位比价" + note
 
 
 def suggestion(line: dict, options: list[Bundle]) -> tuple[str | None, str]:

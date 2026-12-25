@@ -66,7 +66,7 @@ def _header(frame):
     if len(frame.nodes)>=3 and frame.nodes[0].text=="\ue005" and frame.nodes[2].text=="\ue000":
         back, field, clear = frame.nodes[:3]
         y = field.center[1]
-        if (field.text and field.text[0] < "\ue000" and field.enabled and
+        if (field.text and not "\ue000" <= field.text[0] <= "\uf8ff" and field.enabled and
                 .015*frame.height < y < .09*frame.height and
                 max(abs(back.center[1]-y), abs(clear.center[1]-y)) < .02*frame.height and
                 back.center[0] < .10*frame.width < field.center[0] < clear.center[0] < frame.width and
@@ -76,7 +76,7 @@ def _header(frame):
     if any(n.text=="\ue051" and n.center[1]<.10*frame.height for n in frame.nodes):
         return None
     nodes = [n for n in frame.nodes if n.text and .10 * frame.width < n.center[0] < .83 * frame.width
-             and .015 * frame.height < n.center[1] < .09 * frame.height and n.text[0] < "\ue000"
+             and .015 * frame.height < n.center[1] < .09 * frame.height and not "\ue000" <= n.text[0] <= "\uf8ff"
              and n.text not in {"全部", "快递发货", "筛选", "综合排序", "销量", "价格"}]
     return nodes[0] if len(nodes) == 1 else None
 

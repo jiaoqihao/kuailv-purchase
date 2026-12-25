@@ -679,7 +679,7 @@ class MobileShop:
                 if 0.1 * frame.width < n.center[0] < 0.8 * frame.width
                 and n.center[1] < frame.height * 0.11
                 and n.text
-                and n.text[0] < "\ue000"
+                and not "\ue000" <= n.text[0] <= "\uf8ff"
                 and n.text not in {"全部", "快递发货", "搜索"}
             ]
             if self._last_search and not allow_visible_query:
@@ -748,7 +748,7 @@ class MobileShop:
 
     def _ranked(self, frame, line, *, prefer_grade=True):
         """选择销量与等级，滚动收集不同卡片及包装。列表顶置商品未必按月售排列。"""
-        quality = CATEGORIES[line["category"]]
+        quality = CATEGORIES.get(line.get("category"), "")
 
         def read():
             for _ in range(5):
@@ -764,6 +764,8 @@ class MobileShop:
         def control(screen, label):
             return _only([n for n in screen.nodes if n.text == label], "无法唯一识别" + label)
 
+        if line.get("fill_missing"):
+            return self._bounded_candidates(frame, line, read)
         self._tap(frame, control(frame, "销量"))
         frame = read()
         for _ in range(_MAX_RESULT_SCREENS):
@@ -776,7 +778,7 @@ class MobileShop:
         kind = "牛心白" if line.get("original_query", line["query"]) == "牛心菜" else ""
         expected = "已选：" + (kind + "，" if kind else "") + quality
         self.grade_filtered = expected in frame.page.texts
-        if (prefer_grade and not self._best_effort and "品质等级" in frame.page.texts and "筛选" in frame.page.texts
+        if (quality and prefer_grade and not self._best_effort and "品质等级" in frame.page.texts and "筛选" in frame.page.texts
                 and not self.grade_filtered):
             self._tap(frame, control(frame, "筛选"))
             panel = self._read()
@@ -1054,10 +1056,11 @@ class MobileShop:
         if (
             line is not None
             and "销量" not in frame.page.texts
+            and not line.get("fill_missing")
             and self.device.identity != "offline-demo"
         ):
             raise Review("没有销量排序入口，请核对快驴版本")
-        if line is not None and "销量" in frame.page.texts:
+        if line is not None and ("销量" in frame.page.texts or line.get("fill_missing")):
             self._ranked_query = query
             return self._ranked(frame, line, prefer_grade=prefer_grade)
         # 展开后所有下方行都会移动，所以每次展开都从新层级定位。

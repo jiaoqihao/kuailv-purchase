@@ -174,6 +174,36 @@ def match_names(key, requested, candidates):
     return {candidates[i] for i in ids}
 
 
+def quick_search_term(name, term):
+    for word, queries in (
+        ("蟹味菇", ("海鲜菇", "蟹味菇")),
+        ("小宽面", ("宽面", "鲜面条")),
+        ("培根", ("培根", "猪肉培根")),
+        ("南瓜饼", ("南瓜饼", "速冻南瓜饼")),
+        ("春卷", ("春卷", "速冻春卷")),
+        ("馒头", ("奶香小馒头", "小馒头")),
+        ("花卷", ("葱油花卷", "花卷")),
+        ("素菜包", ("香菇青菜包", "素菜包")),
+        ("球生菜", ("球生菜", "生菜")),
+    ):
+        if word in name:
+            return queries[0]
+    short = re.sub(r"[（(](?:早餐用|补货)[）)]|[-－]\s*[袋包盒件箱]$", "", term).strip()
+    return short or term
+
+
+def match_substitutes(key, original, candidates):
+    result = ask(key, '在输入候选中逐个找可替代原单的同类食材。品牌、等级、大小、包装、面条宽度可不同。'
+                 '保留食品种类及做菜用途。鲜面可换其他鲜面，早餐培根可换其他猪肉培根。'
+                 '排除完全不同的食材、装饰品、调料、混合套餐、赠品或无法识别的款。'
+                 '返回所有合格候选的输入编号，例如 {"matches":[0,2]}。',
+                 dict(requested=original, candidates=dict(enumerate(candidates))))
+    chosen = result.get("matches")
+    if not isinstance(chosen, list) or any(type(i) is not int or not 0 <= i < len(candidates) for i in chosen):
+        raise Review("同类商品核对返回了无效编号")
+    return {candidates[i] for i in chosen}
+
+
 def audit(key, lines, items, cart):
     rows = {r.sku: r for r in cart.rows}
     for line in lines:

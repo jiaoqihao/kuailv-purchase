@@ -72,6 +72,7 @@ def _parse_name(name):
     while prefix:=_PREFIX.match(term):
         found.add(prefix[1] or prefix[2])
         term=term[prefix.end():]
+    term = re.sub(r"^[（(]北京[）)]", "", term)
     end=re.search(rf"(?:[-－ ]|[（(【\[])({_MEAL}|客用)[）)】\]]?$",term)
     if end:
         found.add("客用餐" if end[1]=="客用" else end[1])

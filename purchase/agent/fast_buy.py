@@ -1,6 +1,7 @@
 """按平台销量结果的前五至前十个商品卡选购。"""
 
 from decimal import Decimal
+import os
 
 from ..checkout import require
 from ..device import Review
@@ -13,6 +14,7 @@ from .navigation import SALES, StaleNavigation, result_matches
 class FastBuyer:
     def __init__(self, model, harness):
         self.model, self.h = model, harness
+        self.quick = os.environ.get("KUAILV_FILL_MISSING") == "1"
         self.ranks = {}
         self.opened = set()
         self.inspected = set()
@@ -62,6 +64,8 @@ class FastBuyer:
                 if term in {h.nav.last_query, h.nav.typed} and _empty_results(seen.frame) and result_matches(seen.frame, term):
                     return False
                 if h.search_verified and h.nav.last_query == term:
+                    if self.quick:
+                        return True
                     sales = [b for b in h.buttons.values() if b.kind == "sort" and b.label in SALES]
                     if len(sales) == 1:
                         h.catalog.current_prices.clear()
@@ -203,11 +207,14 @@ class FastBuyer:
                 return set(eligible)
 
             requirement = {k: h.requirement[k] for k in ("name", "spec", "qty", "unit")}
-            eligible = self.model.ask("match", dict(original=requirement, candidates=evidence),
+            eligible = self.model.ask("match", dict(original=requirement, candidates=evidence,
+                                      allow_substitutes=self.quick),
                                       validate=validate, max_tokens=700)
             checked.update({key: key in eligible for key in ids})
-        return sorted((q for q in quotes if checked[q["candidate_id"]]),
-                      key=lambda q: (Decimal(q["total"]), self.ranks[self._group(h.catalog.cards[q["candidate_id"]])]))
+        def rank(offer):
+            position = self.ranks[self._group(h.catalog.cards[offer["candidate_id"]])]
+            return (position,) if self.quick else (Decimal(offer["total"]), position)
+        return sorted((q for q in quotes if checked[q["candidate_id"]]), key=rank)
 
     def _add(self, offer):
         h, key = self.h, offer["candidate_id"]
@@ -225,7 +232,8 @@ class FastBuyer:
                             return None
                         request["selection"] = dict(candidate_id=key, count=offer["count"],
                                                      difference="数量偏差" if Decimal(offer["delta"]) else "完全符合",
-                                                     reason="匹配原单品名与规格，按本批足量报价的最低总价加购")
+                                                     reason=("核实同类商品可购，直接买足" if self.quick else
+                                                             "匹配原单品名与规格，按本批足量报价的最低总价加购"))
                     h.budget.next()
                     result = h.call(request)
                     if result.get("done") or result.get("replan"):
@@ -256,9 +264,18 @@ class FastBuyer:
         for term in queries:
             if not self._search(term):
                 continue
+            self.ranks.clear()
+            self.opened.clear()
+            self.inspected.clear()
+            self.last_frame = ()
             checked = {}
-            for limit in (5, 10):
-                self._scan(limit, self.h.seen or self._observe())
+            for scan in ((0, 5, 10) if self.quick else (5, 10)):
+                seen = self.h.seen or self._observe()
+                limit = scan or 5
+                if scan:
+                    self._scan(limit, seen)
+                else:
+                    self._record(seen)
                 for _ in range(2):
                     self.reprice = False
                     choices = self._choices(limit, checked)

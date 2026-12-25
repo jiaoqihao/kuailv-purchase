@@ -6,6 +6,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
+from math import ceil
 from pathlib import Path
 import re
 import secrets
@@ -20,7 +21,7 @@ from .device import Device, Review
 from .ledger import Ledger, Progress, request_hash, source_key
 from . import cancellation
 from .mobile import MobileShop
-from .packing import Bundle, Pack, Product, automatic_choice, choices, clean, exact_name, matches_pack, suggestion
+from .packing import Bundle, Pack, Product, automatic_choice, choices, clean, exact_name, matches_pack, suggestion, sku_for
 from .piece_counts import piece_weight_issue
 from .plan import CATEGORIES, configured_store, fingerprint, local_stores, number
 from .product_rules import RICE, fixed_rice, title_issue
@@ -103,6 +104,8 @@ def _order_search_terms(line):
 
 def _program_line(store, line):
     """明确的原单品种优先于搜索词建议。只作用于自动选购。"""
+    if line.get("fill_missing"):
+        return line
     if fixed_rice(line, store):
         return dict(line, _fixed_rice=True, original_query="/".join(RICE), query=RICE[0])
     if "水芹" in clean(line["name"]).replace(" ", ""):
@@ -111,6 +114,8 @@ def _program_line(store, line):
 
 
 def _program_allowed(store, line, product):
+    if line.get("fill_missing"):
+        return True
     # 同品模型的判断不能替代明确的品种及单袋重量要求。
     if title_issue(line, product.name, store) or piece_weight_issue(line, product.name, product.spec, product.piece_labels):
         return False
@@ -127,6 +132,17 @@ def _program_allowed(store, line, product):
 
 def _program_options(store, line, products, shop):
     allowed = [p for p in products if _program_allowed(store, line, p)]
+    if line.get("fill_missing"):
+        demand = Fraction(line["qty"])
+        bundles = []
+        for product in allowed:
+            size = product.size_for(line)
+            if not product.supplier or not size:
+                continue
+            count = ceil(demand / size)
+            if count > 0 and (product.stock_limit is None or count <= product.stock_limit):
+                bundles.append(Bundle((Pack(product, count),)))
+        return bundles
     if not line.get("_fixed_rice"):
         return choices(line, allowed, round_up=True, same_product=shop.same_product)
     # 每条报价独立核对供应商、库存和整包数量。销量、等级和「最近买过」不挤掉低价固定款。
@@ -168,7 +184,7 @@ def _confirmed_bundle(line, cart, state):
         if measurement is None:
             return None
         size, unit, reason = measurement
-        quality = CATEGORIES[line["category"]]
+        quality = CATEGORIES.get(line.get("category"), "")
         if line.get("allow_ungraded") and not clean(row.name).endswith(f" {quality}"):
             quality = ""
         card = Card(row.name, row.spec, row.price, size, unit, False, reason, quality=quality)
@@ -179,6 +195,40 @@ def _confirmed_bundle(line, cart, state):
         packs.append(Pack(product, row.count))
     bundle = Bundle(tuple(packs))
     return bundle if bundle.quantities == state.target and bundle.signature == state.signature else None
+
+
+def normalize_usb_cart(db, source, view):
+    """沿用直读已落盘的商品身份，兼容购物车的商户省略及原包名称。"""
+    from .agent.identity import norm, same_title, _cart_display_name
+    import json
+    plans = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='usb_plans'").fetchone():
+        plans.extend(p for raw, in db.execute("SELECT data FROM usb_plans WHERE source=?", (source,))
+                     for p in json.loads(raw))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_events'").fetchone():
+        plans.extend(json.loads(raw) for raw, in db.execute(
+            "SELECT data FROM agent_events WHERE source=? AND event='工作台补购规格'", (source,)))
+    rows = []
+    for row in view.rows:
+        matches = {sku_for(p["title"], p["supplier"], p["spec"]): p for p in plans if
+                   norm(p["spec"]) == norm(row.spec) and
+                   (not row.supplier or not p["supplier"] or norm(row.supplier) == norm(p["supplier"])) and
+                   (same_title(p["title"], row.name) or _cart_display_name(p["title"], row.name) or
+                    norm(row.name) == norm(p.get("cart_alias", "")) or
+                    norm(row.name) == _former_title(p["title"])) and row.price == Decimal(p["price"])}
+        if len(matches) == 1:
+            plan = next(iter(matches.values()))
+            row = CartRow(plan["title"], plan["supplier"], plan["spec"], row.count, row.price)
+        rows.append(row)
+    if len({r.sku for r in rows}) != len(rows):
+        raise Review("直读加购的同名商品无法唯一核对")
+    return CartView(view.store, tuple(rows), view.unavailable, view.gifts, view.displayed_total)
+
+
+def _former_title(title):
+    from .agent.identity import norm
+    match = re.fullmatch(r"(\[[^\]]+\])[^()]+\(原([^()]+)\)(.*)", norm(title))
+    return "".join(match.groups()) if match else ""
 
 
 class CartWorkflow:
@@ -192,6 +242,7 @@ class CartWorkflow:
         self.order_ref = None
         self.order_keys = ()
         self.match_names = None
+        self.match_substitutes = None
         self.retention = None
         self.batch_enabled = False
 
@@ -240,7 +291,8 @@ class CartWorkflow:
             raise Review("该商品在当前门店有多行记录，请先核对合并数量")
         return key
 
-    def prepare_order(self, plan, store, lines, *, protect_phone=False, order_ref=None, retention=None):
+    def prepare_order(self, plan, store, lines, *, protect_phone=False, order_ref=None, retention=None,
+                      preserve_cart=False):
         with self._lock():
             keys = tuple(self._validate(plan, store, line) for line in lines)
             self.order_cart = None
@@ -252,15 +304,33 @@ class CartWorkflow:
             if self.retention is not None:
                 self.order_cart = self.retention.open(self,lines)
                 return "已逐项核对原车以及本次加购进度，保留既有商品"
-            if any(self.ledger.get(key) for key in keys):
+            if preserve_cart or any(self.ledger.get(key) for key in keys):
                 if order_ref:
                     with self.ledger.db:
                         snapshots.claim_build(self.ledger.db, store["app"], *order_ref)
-                self.order_cart = self.order_shop.cart(switch=True)
-                return "已有本单加购记录，保留购物车并逐项复核"
+                self.order_cart = (self._read_preserved_cart(switch=True) if preserve_cart
+                                   else self.order_shop.cart(switch=True))
+                if order_ref:
+                    self.order_cart = normalize_usb_cart(self.ledger.db, order_ref[0], self.order_cart)
+                return ("已读取实车，保留原有商品和已加购份数" if preserve_cart
+                        else "已有本单加购记录，保留购物车并逐项复核")
             cleared = self.order_shop.prepare_cart(protect_phone=protect_phone)
             self.order_cart = CartView(store["app"], ())
             return "已清空目标门店购物车并核对空车" if cleared else "目标门店购物车为空"
+
+    def _read_preserved_cart(self, *, switch=False):
+        from .agent.cart import read_cart
+        view = read_cart(self.order_shop, switch=switch)
+        evidence = self.ledger.evidence(self.order_keys)
+        rows = []
+        for row in view.rows:
+            if not row.supplier and row.price is not None:
+                matches = {supplier for sku, (supplier, price) in evidence.items()
+                           if supplier and Decimal(price) == row.price and sku_for(row.name, supplier, row.spec) == sku}
+                if len(matches) == 1:
+                    row = CartRow(row.name, matches.pop(), row.spec, row.count, row.price)
+            rows.append(row)
+        return CartView(view.store, tuple(rows), view.unavailable, view.gifts, view.displayed_total)
 
     def add_order_line(self, plan, store, line, report, *, skip_done=False):
         """同一单内按商品页回读份数，最后再核对一次完整购物车。"""
@@ -270,7 +340,12 @@ class CartWorkflow:
             if shop is None or cart is None or shop.store != store["app"]:
                 raise Review("本单购物车状态需要重新核对")
             request = request_hash(store, line)
-            state = self.ledger.verify(key, request, cart.quantities, order_keys=self.order_keys)
+            try:
+                state = self.ledger.verify(key, request, cart.quantities, order_keys=self.order_keys)
+            except Review:
+                if not line.get("fill_missing") or not self._release_missing_usb(line, key, request):
+                    raise
+                state = None
             if state and state.done and skip_done:
                 return None
             line = _program_line(store, line)
@@ -313,15 +388,31 @@ class CartWorkflow:
                     products[product_key] = product
                     sources[product_key] = (query, search_line, prefer_grade)
 
-            for term in _order_search_terms(line):
-                collect(term, original, prefer_grade=not line.get("_fixed_rice"))
+            flexible = line.get("fill_missing") and not state
+            term = ""
+            if flexible:
+                from .advisor import quick_search_term
+                term = quick_search_term(line["name"], line["query"])
+                try:
+                    bundle = self._recover_from_visible_results(line, key, request, term, report)
+                except Review as exc:
+                    if self.ledger.get(key):
+                        raise
+                    report(3, f"{line['name']} · 补购搜索「{term}」{exc}")
+                else:
+                    if bundle is not None:
+                        return bundle
+                collect(term, term, prefer_grade=False)
+            else:
+                for term in _order_search_terms(line):
+                    collect(term, original, prefer_grade=not line.get("_fixed_rice"))
             selection_line = line
             options = _program_options(store, selection_line, products.values(), shop)
             if line.get("_fixed_rice") and not options:
                 raise Review("两款指定大米均未核实可购的25kg装，请人工核对")
             if line["query"] == "水芹" and not options and not problem:
                 raise Review("未核实可购的水芹，禁止使用香芹或其他芹菜代替")
-            if (not line.get("_fixed_rice") and line.get("best_effort")
+            if (not flexible and not line.get("_fixed_rice") and line.get("best_effort")
                     and not any(option.packs[0].product.supplier for option in options)
                     and "/" in original and "大米" in original):
                 products.clear()
@@ -331,7 +422,7 @@ class CartWorkflow:
                 collect("东北大米25kg", "大米")
                 options = _program_options(store, selection_line, products.values(), shop)
             fallback_query = selection_line.get("original_query", original)
-            alternate = _alternate_search(fallback_query) if line.get("best_effort") and not state else None
+            alternate = _alternate_search(fallback_query) if line.get("best_effort") and not state and not flexible else None
             if fallback_query == "大米" and selection_line is not line:
                 alternate = "大米25kg"
             alternates = [(alternate, fallback_query)] if alternate else []
@@ -346,7 +437,8 @@ class CartWorkflow:
                     collect(term, match_query)
                     options = _program_options(store, selection_line, products.values(), shop)
                     continue
-                selected, reason = automatic_choice(selection_line, options)
+                selected, reason = ((options[0].signature, "已核实可购的同类商品，直接买足")
+                                    if flexible else automatic_choice(selection_line, options))
                 if not selected:
                     if alternates:
                         problem = Review(reason)
@@ -369,6 +461,135 @@ class CartWorkflow:
             if problem:
                 raise problem
             raise Review("搜索前 10 条里没有读到可加购的同类商品")
+
+    def _release_missing_usb(self, line, key, request):
+        """两次实车均证明已核实的旧直读商品完全不在，才允许重新选购。"""
+        if not self.order_ref:
+            return False
+        from .agent.checkpoint import event
+        from .agent.identity import norm, same_title
+        import json
+        db, shop = self.ledger.db, self.order_shop
+        source, order = self.order_ref
+        state = self.ledger.get(key)
+        if not state or not state.done or not state.target or state.request != request:
+            return False
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='usb_plans'").fetchone():
+            return False
+        row = db.execute("SELECT data FROM usb_plans WHERE source=? AND code=?",
+                         (source, line["item_code"])).fetchone()
+        if not row or set(state.target) & self.order_cart.quantities.keys():
+            return False
+        plans = json.loads(row[0])
+        if not plans:
+            return False
+        prior = self.order_cart
+        fresh = normalize_usb_cart(db, source, self._read_preserved_cart())
+        titles = [p["title"] for p in plans]
+        term = norm(line["query"])
+        if (fresh.quantities != prior.quantities or set(state.target) & fresh.quantities.keys() or
+                any((term and term in norm(row.name)) or any(same_title(title, row.name) for title in titles)
+                    for row in (*fresh.rows, *fresh.unavailable))):
+            return False
+        with db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            if (snapshots.building_order(db, shop.store) != order or
+                    db.execute("SELECT 1 FROM purchase_runs WHERE source=?", (source,)).fetchone()):
+                raise Review("本单交接状态已变化，暂停补购")
+            changed = db.execute("DELETE FROM cart_progress WHERE source=? AND revision=? AND pending=''",
+                                 (key, state.revision)).rowcount
+            if changed != 1:
+                raise Review("本品项加购记录已变化，暂停补购")
+            event(db, source, "两次回读确认直读商品不在车，重新补购",
+                  {"previous": plans, "confirmed": state.confirmed, "request": state.request,
+                   "signature": state.signature, "revision": state.revision}, line["item_code"])
+            db.execute("DELETE FROM cart_evidence WHERE source=?", (key,))
+            db.execute("DELETE FROM usb_plans WHERE source=? AND code=?", (source, line["item_code"]))
+        self.order_cart = fresh
+        return True
+
+    def _recover_from_visible_results(self, line, key, request, query, report):
+        """补购使用真机可见规格，直接落在本工作台的加购账本。"""
+        from portable_skill.phone import DirectShop
+        from portable_skill.cart import package_size
+        from .agent.checkpoint import event
+        shop = DirectShop(self.order_shop.device, self.order_shop.store)
+        shop._verified, shop._verified_address = self.order_shop._verified, self.order_shop._verified_address
+        report(3, f"{line['name']} · 补购搜索「{query}」")
+        offers = shop.quote(query, quick=True)
+        names = list(dict.fromkeys(offer.title for offer in offers))
+        if not names:
+            return None
+        accepted = (self.match_substitutes(line["name"], names) if self.match_substitutes else
+                    self.match_names(query, names) if self.match_names else set(names) & {query})
+        rows = {row.sku: row for row in self.order_cart.rows}
+        counts = self.order_cart.quantities
+        choices = []
+        for offer in offers:
+            if offer.title not in accepted:
+                continue
+            try:
+                size = package_size(offer, line)
+            except Review:
+                from .agent.packaging import parse_package, WEIGHTS
+                try:
+                    pack = parse_package(offer.spec)
+                except Review:
+                    continue
+                interchangeable = {"包", "袋", "盒"}
+                if line["unit"] not in interchangeable:
+                    continue
+                visible_packs = interchangeable & pack.amounts.keys()
+                if visible_packs:
+                    size = max(pack.amounts[u] for u in visible_packs)
+                elif WEIGHTS.keys() & pack.amounts.keys() and re.search(r"[包装袋盒]装|单[袋包盒]", offer.title):
+                    size = Fraction(1)
+                else:
+                    continue
+            count = ceil(Fraction(line["qty"]) / size)
+            if count < 1 or offer.limit is not None and count > offer.limit:
+                continue
+            product = Product(offer.title, offer.supplier, offer.spec, size, line["unit"], offer.price, sales=offer.sales)
+            bundle = Bundle((Pack(product, count),))
+            if product.sku not in counts and not _conflicts(self.order_cart, line, bundle, None):
+                choices.append((bundle, offer))
+        for bundle, offer in choices:
+            product, target = bundle.packs[0].product, bundle.packs[0].count
+            try:
+                point = shop.point(query, offer, 0)
+            except Review:
+                if not any(r.key == offer.key and r.price == offer.price
+                           for r in shop.quote(query, title=offer.title, target=offer.key)):
+                    continue
+                try:
+                    point = shop.point(query, offer, 0)
+                except Review:
+                    continue
+            state = None
+            for before in range(target):
+                cancellation.check()
+                if before:
+                    point = shop.point(query, offer, before)
+                def record():
+                    if before == 0 and self.order_ref:
+                        event(self.ledger.db, self.order_ref[0], "工作台补购规格", offer.public(),
+                              line["item_code"])
+
+                self.ledger.reserve(key, request, bundle, product.sku, counts, state, before=record)
+                try:
+                    shop.device.tap(point)
+                    shop.point(query, offer, before + 1, after=point)
+                    counts[product.sku] = before + 1
+                    state = self.ledger.verify(key, request, counts)
+                except Exception:
+                    self.order_cart = None
+                    raise
+                rows[product.sku] = CartRow(product.name, product.supplier, product.spec, before + 1, product.price)
+                self.order_cart = CartView(shop.store, tuple(rows.values()))
+            report(4, f"{line['name']} · 补购 {product.name} {product.spec} × {target}，已核对份数")
+            return bundle
+        return None
 
     def _apply_option(self, key, request, state, line, option, query, sources, report):
         shop, cart = self.order_shop, self.order_cart

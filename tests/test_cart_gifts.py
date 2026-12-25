@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from purchase.agent.cart import cart_rows
 from purchase.android import Node, PACKAGE, Screen
-from purchase.cart_screen import _without_cart_gifts, cart_view, read_full_cart
+from purchase.cart_screen import _cart_gifts, _without_cart_gifts, cart_view, read_full_cart
 from purchase.device import Frame, Review
 
 
@@ -32,6 +32,13 @@ SAUCE = (text("[海天]金标生抽500ml", 1608), text("12瓶", 1680), text("|",
 
 
 class GiftCartTests(TestCase):
+    def test_conditional_reward_is_not_a_cart_item_or_acquired_gift(self):
+        offer = (text("满赠", 1401), text("满20元可获得以下赠品，还差10.25元", 1401),
+                 text("去凑单", 1401), text("\ue008", 1401), text("凑单可赠"),
+                 text("生鲜面条0.5kg/袋"), text("x1"), text("\ue008"))
+        self.assertEqual(cart_rows(PEPPER + offer + SAUCE), cart_rows(PEPPER + SAUCE))
+        self.assertEqual(_cart_gifts(offer)[1], ())
+
     def test_real_gift_before_eighth_purchased_item(self):
         before = tuple(n for i in range(6) for n in
                        (text("其他商品" + str(i)), text("1斤"), text("¥2/袋"), text("1", 1500, "EditText")))

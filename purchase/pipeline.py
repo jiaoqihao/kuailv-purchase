@@ -1,6 +1,7 @@
 """手动与定时共用的采购管线。支付与发货发生不确定结果时锁定原单。"""
 
 from collections import defaultdict
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -400,22 +401,44 @@ class Pipeline:
         self.workflow.match_names = (
             lambda requested, candidates: advisor.match_names(self.advisor_key, requested, candidates)
         ) if self.advisor_key and not self.temp else None
+        from .plan import _parse_name
+        usb_resume = self.mode == "direct" and self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usb_orders'").fetchone() and self.db.execute(
+            "SELECT 1 FROM usb_orders WHERE source=?", (source,)).fetchone()
+        ungraded = {line["item_code"] for line in lines if usb_resume and not line.get("category")
+                    and not _parse_name(line["name"])[1]}
+        fill_missing = self.mode == "direct" and os.environ.get("KUAILV_FILL_MISSING") == "1"
+        if fill_missing:
+            tried = {code for code, in self.db.execute(
+                "SELECT code FROM agent_events WHERE source=? AND event='请求复查'", (source,))}
+            lines = sorted(lines, key=lambda line: line["item_code"] not in tried)
+            self.workflow.match_substitutes = (
+                lambda name, candidates: advisor.match_substitutes(self.advisor_key, name, candidates)
+            ) if self.advisor_key else None
+            self.workflow.batch_enabled = True
         for line in lines:
-            require(line.get("category") in CATEGORIES, line["name"] + " 用餐类别缺失或冲突，请核对")
+            require(line.get("category") in CATEGORIES or line["item_code"] in ungraded,
+                    line["name"] + " 用餐类别缺失或冲突，请核对")
         report(3, "核对门店和本单购物车")
         has_pending = self.db.execute(
             "SELECT 1 FROM manual_carts WHERE confirmed IS NULL LIMIT 1"
         ).fetchone()
         report(3, self.workflow.prepare_order(plan, store, lines, protect_phone=bool(has_pending), retention=retention,
-                                             order_ref=(source, order) if self.mode == "direct" else None))
+                                             order_ref=(source, order) if self.mode == "direct" else None,
+                                             preserve_cart=fill_missing))
         for line in lines:
             code=line["item_code"]
+            if code in ungraded:
+                line = dict(line, usb_no_grade=True)
             started=time.monotonic()
             try:
                 with advisor.monitor(self.db,source,code):
                     if self.mode == "direct":
                         line = dict(line, best_effort=True)
-                    if self.advisor_key and not self.temp:
+                    if fill_missing:
+                        line = dict(line, fill_missing=True)
+                    key = self.workflow._validate(plan, store, line)
+                    if self.advisor_key and not self.temp and not self.workflow.ledger.get(key) and not fill_missing:
                         report(3, "DeepSeek 正在核对商品搜索词")
                         try:
                             term = advisor.suggest(self.advisor_key, line["name"], line["query"])
@@ -486,6 +509,10 @@ class Pipeline:
             require(all(row["order_date"][:10] == today() for row in lines), "已跨日，请核对原单")
             if self.workflow.order_cart is None:
                 raise Review("本单有未核实的加购结果，可恢复或转待付款")
+            if os.environ.get("KUAILV_FILL_MISSING") == "1":
+                actual = {line["item_code"]: Decimal(line["supplied"]) for line in supplied}
+                missing = [line["name"] for line in lines if actual.get(line["item_code"], 0) < Decimal(line["qty"])]
+                require(not missing, "还有待补购品项，保留实车进度：" + "、".join(missing))
             with device_lock(self.root / "device-lock.sqlite3"):
                 try:
                     self.workflow.order_shop.open_cart()

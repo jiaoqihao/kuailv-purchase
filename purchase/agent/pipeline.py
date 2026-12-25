@@ -1,6 +1,7 @@
 """智能体采购入口。手机受单设备锁约束，业务状态由 SQLite 持久化。"""
 
 from dataclasses import replace
+import os
 import time
 
 from ..autocart import device_lock
@@ -22,7 +23,7 @@ from .photos import comparison
 from .recovery import Budget, WriteUncertain
 from .schemas import Phase
 from .trace import Trace
-from .stock import combined, remaining, retire_unavailable
+from .stock import actual_for, combined, remaining, retire_unavailable
 
 
 class FinalCartIssue(Review):
@@ -94,6 +95,11 @@ class AgentPipeline:
         code = row["item_code"]
         base = search_words(original["name"], original["unit"])
         intent = refresh_queries({"queries": [base] if QUERY.fullmatch(base) else []}, original)
+        if os.environ.get("KUAILV_FILL_MISSING") == "1":
+            from ..advisor import quick_search_term
+            term = quick_search_term(original["name"], base)
+            if QUERY.fullmatch(term):
+                intent["queries"] = [term]
         require(intent["queries"], "未找到可用的商品搜索词")
         save_item(self.db, self.source, code, Phase.SEARCH, intent=intent, message="")
         while True:
@@ -250,8 +256,15 @@ class AgentPipeline:
 
     def purchase(self, plan, store, lines):
         from .audit import publish_cart_review, review_and_publish
+        complete_cart = os.environ.get("KUAILV_FILL_MISSING") == "1"
         try:
             result = self.shop(plan, store, lines)
         except FinalCartIssue as exc:
+            if complete_cart:
+                raise
             return publish_cart_review(self.db, self.source, store, lines, str(exc))
+        if complete_cart:
+            cart, view, _ = result
+            missing = [row["name"] for row in lines if not actual_for(cart, row["item_code"], view)[1]]
+            require(not missing, "还有待补购品项，保留实车进度：" + "、".join(missing))
         return review_and_publish(self, store, lines, *result)
